@@ -9,22 +9,121 @@ and verifies:
   1. Positive control: valid /v1/files and /v1/batches wire payloads (including Anthropic, Gemini,
      and Bedrock normalized Batch responses) satisfy the official OpenAI OpenAPI schemas.
   2. Negative control: mutated / broken payloads are strictly rejected by the validator.
-  3. Live loopback HTTP + optional official OpenAI Python SDK (`openai.OpenAI` `client.files` &
-     `client.batches`) contract check against a local stub HTTP server on 127.0.0.1.
+  3. Loopback HTTP CRUD + error-envelope + optional official OpenAI Python SDK (`openai.OpenAI`
+     `client.files` & `client.batches`) contract check against a local stub HTTP server on
+     127.0.0.1.
+
+Writes:
+  - $CONFORMANCE_OUT/verdict.json  (busbar.conformance.verdict/1)
+  - $CONFORMANCE_OUT/report.json   (busbar.conformance.report/1)
 """
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import http.server
 import json
+import os
 import pathlib
 import sys
 import threading
+import urllib.parse
 from typing import Any
 
 SPEC_PATH = pathlib.Path(__file__).resolve().parent / "spec" / "openai-batch-files-openapi.json"
+SUITE_DEFAULT = "openai-batch-files-openapi"
 PINNED_COMMIT = "62d7cac5fbb5ed2cc44ebe113812ed4b490a18a4"
+PINNED_SPEC_DIGEST = "4025c898ced72b216471519e2fd09f6f8df4efbf9390096124fe0cdf9b2a4da7"
+SPEC_VERSION = f"openai-openapi@{PINNED_COMMIT[:12]}"
+STANDARD = "OpenAI Batch API and Files API (OpenAPI 3.1)"
+PLAN = (
+    "3-leg OpenAI Batch+Files OpenAPI 3.1 conformance (positive control, "
+    "negative control graded-red, loopback HTTP and optional OpenAI SDK contract) "
+    "against pinned openai/openai-openapi schemas"
+)
+INPUTS_SCHEMA = "busbar.native-conformance-inputs/1"
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_inputs_manifest(inputs_path: pathlib.Path) -> str:
+    """Verify the staged openai-openapi bundle referenced by BUSBAR_CONFORMANCE_INPUTS."""
+    if not inputs_path.is_file():
+        raise RuntimeError(f"BUSBAR_CONFORMANCE_INPUTS does not exist: {inputs_path}")
+    manifest = json.loads(inputs_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("schema") != INPUTS_SCHEMA:
+        raise RuntimeError(f"unexpected inputs manifest schema (expected {INPUTS_SCHEMA})")
+    bundles = manifest.get("bundles")
+    if not isinstance(bundles, dict) or not bundles:
+        raise RuntimeError("inputs manifest contains no bundles")
+
+    verified: list[str] = []
+    for bundle_name, bundle in sorted(bundles.items()):
+        if not isinstance(bundle, dict):
+            continue
+        bundle_root_raw = bundle.get("path")
+        if not isinstance(bundle_root_raw, str) or not bundle_root_raw:
+            continue
+        bundle_root = pathlib.Path(bundle_root_raw).resolve()
+
+        rev_file = bundle_root / "revision"
+        if rev_file.is_file():
+            got_rev = rev_file.read_text(encoding="utf-8").strip()
+            if got_rev != PINNED_COMMIT:
+                raise RuntimeError(
+                    f"bundle {bundle_name!r} revision mismatch: got {got_rev!r}, "
+                    f"expected {PINNED_COMMIT!r}"
+                )
+
+        files = bundle.get("files") if isinstance(bundle.get("files"), dict) else {}
+        candidates: list[str] = []
+        for preferred in ("openapi.yaml", "src/openapi.yaml"):
+            if preferred in files or (bundle_root / preferred).is_file():
+                candidates.append(preferred)
+        if not candidates:
+            for rel in sorted(files):
+                if not isinstance(rel, str):
+                    continue
+                pure = pathlib.PurePosixPath(rel)
+                if pure.is_absolute() or ".." in pure.parts:
+                    continue
+                if pure.name == "openapi.yaml":
+                    candidates.append(rel)
+
+        for rel in candidates:
+            target = (bundle_root / rel).resolve()
+            if not target.is_relative_to(bundle_root):
+                raise RuntimeError(f"bundle {bundle_name!r} path escapes bundle root: {rel!r}")
+            entry = files.get(rel)
+            if isinstance(entry, dict) and isinstance(entry.get("sha256"), str):
+                recorded = entry["sha256"].lower()
+                if recorded != PINNED_SPEC_DIGEST:
+                    raise RuntimeError(
+                        f"bundle {bundle_name!r} manifest sha256 mismatch for {rel}: "
+                        f"got {recorded}, expected {PINNED_SPEC_DIGEST}"
+                    )
+            if not target.is_file():
+                raise RuntimeError(
+                    f"bundle {bundle_name!r} missing staged file {rel} at {target}"
+                )
+            got_sha = sha256_file(target).lower()
+            if got_sha != PINNED_SPEC_DIGEST:
+                raise RuntimeError(
+                    f"bundle {bundle_name!r} file sha256 mismatch for {rel}: "
+                    f"got {got_sha}, expected {PINNED_SPEC_DIGEST}"
+                )
+            verified.append(f"{bundle_name}:{rel}")
+
+    if not verified:
+        raise RuntimeError("BUSBAR_CONFORMANCE_INPUTS contains no staged openapi.yaml")
+    return ", ".join(verified)
 
 
 def _check_type(value: Any, expected: str | list[str]) -> bool:
@@ -59,7 +158,7 @@ def validate_schema(
         ref = schema["$ref"]
         if not ref.startswith("#/$defs/"):
             return [f"{path}: unsupported $ref {ref}"]
-        target_name = ref[len("#/$defs/"):]
+        target_name = ref[len("#/$defs/") :]
         if target_name not in defs:
             return [f"{path}: unknown $ref {ref}"]
         return validate_schema(instance, defs[target_name], defs, path)
@@ -73,7 +172,9 @@ def validate_schema(
     if "type" in schema and not _check_type(instance, schema["type"]):
         return [f"{path}: expected type {schema['type']}, got {type(instance).__name__}"]
 
-    if "const" in schema and instance != schema["const"]:
+    if "const" in schema and (
+        instance != schema["const"] or type(instance) is not type(schema["const"])
+    ):
         errors.append(f"{path}: expected const {schema['const']!r}, got {instance!r}")
 
     if "enum" in schema and instance not in schema["enum"]:
@@ -213,7 +314,10 @@ def _sample_fixtures() -> dict[str, Any]:
     }
 
 
-def _start_contract_server(fixtures: dict[str, Any]) -> tuple[http.server.ThreadingHTTPServer, int]:
+def _start_contract_server(
+    defs: dict[str, Any],
+    fixtures: dict[str, Any],
+) -> tuple[http.server.ThreadingHTTPServer, int]:
     """Spin up a minimal 127.0.0.1 OpenAI Batch+Files wire contract stub for HTTP/SDK checks."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -228,124 +332,393 @@ def _start_contract_server(fixtures: dict[str, Any]) -> tuple[http.server.Thread
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_error(self, code: int, message: str, param: str | None, err_code: str) -> None:
+            self._send_json(
+                code,
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": message,
+                        "param": param,
+                        "code": err_code,
+                    }
+                },
+            )
+
+        def _read_body(self) -> bytes:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = max(0, int(raw_len))
+            except ValueError:
+                return b""
+            return self.rfile.read(length) if length > 0 else b""
+
         def do_GET(self) -> None:
-            if self.path.startswith("/v1/files/file-out-batch_001/content"):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/v1/files/file-out-batch_001/content":
                 line = (json.dumps(fixtures["BatchRequestOutput"]) + "\n").encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-ndjson")
                 self.send_header("Content-Length", str(len(line)))
                 self.end_headers()
                 self.wfile.write(line)
-            elif self.path.startswith("/v1/files/file-batch-001"):
+            elif path == "/v1/files/file-batch-001":
                 self._send_json(200, fixtures["OpenAIFile"])
-            elif self.path.startswith("/v1/files"):
+            elif path == "/v1/files":
                 self._send_json(200, fixtures["ListFilesResponse"])
-            elif self.path.startswith("/v1/batches/batch_001"):
+            elif path == "/v1/batches/batch_001":
                 self._send_json(200, fixtures["Batch"])
-            elif self.path.startswith("/v1/batches"):
+            elif path == "/v1/batches":
                 self._send_json(200, fixtures["ListBatchesResponse"])
             else:
                 self._send_json(404, fixtures["ErrorResponse"])
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length)
-            if self.path.startswith("/v1/files"):
+            path = urllib.parse.urlsplit(self.path).path
+            body = self._read_body()
+            if path == "/v1/files":
                 self._send_json(200, fixtures["OpenAIFile"])
-            elif self.path.endswith("/cancel"):
+            elif path == "/v1/batches/batch_001/cancel":
                 cancelled = dict(fixtures["Batch"])
                 cancelled["status"] = "cancelling"
                 self._send_json(200, cancelled)
-            elif self.path.startswith("/v1/batches"):
+            elif path == "/v1/batches":
+                try:
+                    req = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_error(400, "Invalid JSON request body", None, "invalid_json")
+                    return
+                errs = validate_schema(req, defs["CreateBatchRequest"], defs)
+                if errs:
+                    self._send_error(400, errs[0], None, "invalid_request")
+                    return
                 self._send_json(200, fixtures["Batch"])
             else:
                 self._send_json(404, fixtures["ErrorResponse"])
 
         def do_DELETE(self) -> None:
-            if self.path.startswith("/v1/files/"):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/v1/files/file-batch-001":
                 self._send_json(200, fixtures["DeleteFileResponse"])
             else:
                 self._send_json(404, fixtures["ErrorResponse"])
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
+    port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, port
 
 
-def run_http_contract_leg(defs: dict[str, Any], fixtures: dict[str, Any]) -> None:
-    server, port = _start_contract_server(fixtures)
+def run_http_contract_leg(
+    defs: dict[str, Any],
+    fixtures: dict[str, Any],
+) -> tuple[int, int, list[str], str]:
+    """Run loopback HTTP CRUD + error-envelope checks plus optional openai Python SDK check."""
+    server, port = _start_contract_server(defs, fixtures)
+    passed = 0
+    total = 0
+    failures: list[str] = []
+    sdk_note = "sdk=not-installed"
+    conn: http.client.HTTPConnection | None = None
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        checks = [
-            ("GET", "/v1/files", "ListFilesResponse"),
-            ("GET", "/v1/files/file-batch-001", "OpenAIFile"),
-            ("GET", "/v1/batches", "ListBatchesResponse"),
-            ("GET", "/v1/batches/batch_001", "Batch"),
-            ("POST", "/v1/batches/batch_001/cancel", "Batch"),
-            ("DELETE", "/v1/files/file-batch-001", "DeleteFileResponse"),
+        batch_req_bytes = json.dumps(fixtures["CreateBatchRequest"]).encode("utf-8")
+        checks: list[tuple[str, str, str, int, bytes | None, dict[str, str], str]] = [
+            (
+                "upload_file",
+                "POST",
+                "/v1/files",
+                200,
+                b'{"custom_id":"req-1"}\n',
+                {"Authorization": "Bearer vk-test", "Content-Type": "application/jsonl"},
+                "OpenAIFile",
+            ),
+            (
+                "list_files",
+                "GET",
+                "/v1/files",
+                200,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "ListFilesResponse",
+            ),
+            (
+                "get_file",
+                "GET",
+                "/v1/files/file-batch-001",
+                200,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "OpenAIFile",
+            ),
+            (
+                "get_missing_file_error",
+                "GET",
+                "/v1/files/file-missing",
+                404,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "ErrorResponse",
+            ),
+            (
+                "create_batch",
+                "POST",
+                "/v1/batches",
+                200,
+                batch_req_bytes,
+                {"Authorization": "Bearer vk-test", "Content-Type": "application/json"},
+                "Batch",
+            ),
+            (
+                "list_batches",
+                "GET",
+                "/v1/batches",
+                200,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "ListBatchesResponse",
+            ),
+            (
+                "get_batch",
+                "GET",
+                "/v1/batches/batch_001",
+                200,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "Batch",
+            ),
+            (
+                "cancel_batch",
+                "POST",
+                "/v1/batches/batch_001/cancel",
+                200,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "Batch",
+            ),
+            (
+                "get_missing_batch_error",
+                "GET",
+                "/v1/batches/batch_missing",
+                404,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "ErrorResponse",
+            ),
+            (
+                "delete_file",
+                "DELETE",
+                "/v1/files/file-batch-001",
+                200,
+                None,
+                {"Authorization": "Bearer vk-test"},
+                "DeleteFileResponse",
+            ),
         ]
-        for method, path, schema_name in checks:
-            conn.request(method, path, headers={"Authorization": "Bearer vk-test"})
-            resp = conn.getresponse()
-            raw = resp.read()
-            if resp.status != 200:
-                raise AssertionError(f"{method} {path} returned {resp.status}")
-            doc = json.loads(raw.decode("utf-8"))
-            errs = validate_schema(doc, defs[schema_name], defs)
-            if errs:
-                raise AssertionError(f"{method} {path} failed {schema_name}: {errs}")
 
-        conn.request("GET", "/v1/files/file-out-batch_001/content")
-        resp = conn.getresponse()
-        raw_ndjson = resp.read().decode("utf-8").strip().splitlines()
-        if resp.status != 200 or not raw_ndjson:
-            raise AssertionError("content download failed")
-        for line in raw_ndjson:
-            errs = validate_schema(json.loads(line), defs["BatchRequestOutput"], defs)
-            if errs:
-                raise AssertionError(f"output JSONL failed BatchRequestOutput: {errs}")
-        conn.close()
+        for name, method, path, expected_status, body, headers, schema_name in checks:
+            total += 1
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status != expected_status:
+                    failures.append(f"{name}: {method} {path} returned {resp.status}, want {expected_status}")
+                    continue
+                doc = json.loads(raw.decode("utf-8"))
+                errs = validate_schema(doc, defs[schema_name], defs)
+                if errs:
+                    failures.append(f"{name}: {method} {path} failed {schema_name}: {errs}")
+                    continue
+                if name == "cancel_batch" and doc.get("status") != "cancelling":
+                    failures.append(f"{name}: expected status 'cancelling', got {doc.get('status')!r}")
+                    continue
+                passed += 1
+            except Exception as exc:
+                failures.append(f"{name}: {exc}")
+
+        total += 1
+        try:
+            conn.request("GET", "/v1/files/file-out-batch_001/content")
+            resp = conn.getresponse()
+            raw_ndjson = resp.read().decode("utf-8").strip().splitlines()
+            if resp.status != 200 or not raw_ndjson:
+                failures.append(f"file_content: status={resp.status}, lines={len(raw_ndjson)}")
+            else:
+                line_errs: list[str] = []
+                for line in raw_ndjson:
+                    line_errs.extend(validate_schema(json.loads(line), defs["BatchRequestOutput"], defs))
+                if line_errs:
+                    failures.append(f"file_content: {line_errs}")
+                else:
+                    passed += 1
+        except Exception as exc:
+            failures.append(f"file_content: {exc}")
 
         # Optional official OpenAI Python SDK contract check when `openai` is installed.
         try:
             import openai  # type: ignore
-
-            client = openai.OpenAI(
-                base_url=f"http://127.0.0.1:{port}/v1",
-                api_key="vk-test-contract",
-            )
-            listed = client.files.list()
-            assert len(listed.data) == 1 and listed.data[0].id == "file-batch-001"
-            got_file = client.files.retrieve("file-batch-001")
-            assert got_file.purpose == "batch"
-            got_batch = client.batches.retrieve("batch_001")
-            assert got_batch.status == "completed"
-            cancelled = client.batches.cancel("batch_001")
-            assert cancelled.status == "cancelling"
-            deleted = client.files.delete("file-batch-001")
-            assert deleted.deleted is True
-            print("PASS: official openai Python SDK client.files & client.batches contract leg")
         except ImportError:
             print("SKIP: optional `openai` Python SDK package not installed; stdlib HTTP leg passed")
+        else:
+            total += 1
+            try:
+                client = openai.OpenAI(
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    api_key="vk-test-contract",
+                )
+                listed = client.files.list()
+                assert len(listed.data) == 1 and listed.data[0].id == "file-batch-001"
+                got_file = client.files.retrieve("file-batch-001")
+                assert got_file.purpose == "batch"
+                got_batch = client.batches.retrieve("batch_001")
+                assert got_batch.status == "completed"
+                cancelled = client.batches.cancel("batch_001")
+                assert cancelled.status == "cancelling"
+                deleted = client.files.delete("file-batch-001")
+                assert deleted.deleted is True
+                passed += 1
+                sdk_note = "sdk=pass"
+                print("PASS: official openai Python SDK client.files & client.batches contract leg")
+            except Exception as exc:
+                sdk_note = "sdk=fail"
+                failures.append(f"openai_sdk: {exc}")
     finally:
+        if conn is not None:
+            conn.close()
         server.shutdown()
         server.server_close()
+    return passed, total, failures, sdk_note
+
+
+def write_outputs(
+    out_dir: pathlib.Path,
+    suite: str,
+    status: str,
+    armed: bool,
+    reason: str,
+    *,
+    passed: int,
+    total: int,
+    failed: int,
+    skipped: int = 0,
+    control_status: str,
+    neg_control_status: str,
+) -> None:
+    """Write busbar.conformance.verdict/1 and busbar.conformance.report/1 artifacts."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    verdict = {
+        "schema": "busbar.conformance.verdict/1",
+        "suite": suite,
+        "status": status,
+        "armed": armed,
+        "standard": STANDARD,
+        "plan": PLAN,
+        "spec_version": SPEC_VERSION,
+        "reason": reason,
+    }
+    (out_dir / "verdict.json").write_text(
+        json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    report = {
+        "schema": "busbar.conformance.report/1",
+        "kind": "conformance",
+        "origin": "ours",
+        "suite": {
+            "name": suite,
+            "version": SPEC_VERSION,
+            "commit": PINNED_COMMIT,
+        },
+        "passed": passed,
+        "total": total,
+        "failed": failed,
+        "skipped": skipped,
+        "controls": {
+            "origin": "ours",
+            "control": control_status,
+            "negative_control": neg_control_status,
+        },
+    }
+    (out_dir / "report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def main() -> int:
-    spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
-    assert spec.get("x-source-commit") == PINNED_COMMIT, "unexpected openai-openapi pin"
-    defs = spec["$defs"]
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    suite = os.environ.get("CONFORMANCE_SUITE", SUITE_DEFAULT)
+    out_dir = pathlib.Path(
+        os.environ.get("CONFORMANCE_OUT", str(repo_root / "target" / "conformance" / suite))
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+        if spec.get("x-source-commit") != PINNED_COMMIT:
+            raise RuntimeError(
+                f"unexpected openai-openapi commit pin: {spec.get('x-source-commit')!r}"
+            )
+        if spec.get("x-source-sha256") != PINNED_SPEC_DIGEST:
+            raise RuntimeError(
+                f"unexpected openai-openapi sha256 pin: {spec.get('x-source-sha256')!r}"
+            )
+        defs = spec["$defs"]
+
+        inputs_raw = os.environ.get("BUSBAR_CONFORMANCE_INPUTS", "").strip()
+        if inputs_raw:
+            verified_inputs = verify_inputs_manifest(pathlib.Path(inputs_raw))
+            inputs_note = f"; staged inputs verified ({verified_inputs})"
+            print(f"PASS: staged inputs manifest verified ({verified_inputs})")
+        else:
+            inputs_note = ""
+    except Exception as exc:
+        reason = f"spec/inputs verification failed: {exc}"
+        print(f"FAIL: {reason}", file=sys.stderr)
+        write_outputs(
+            out_dir,
+            suite,
+            "fail",
+            True,
+            reason,
+            passed=0,
+            total=0,
+            failed=0,
+            control_status="not-run",
+            neg_control_status="not-run",
+        )
+        return 1
+
     fixtures = _sample_fixtures()
 
     # Leg 1: Positive control against pinned official openai-openapi schemas.
+    pos_failures: list[str] = []
     for name, doc in fixtures.items():
         errs = validate_schema(doc, defs[name], defs)
         if errs:
-            print(f"FAIL [positive] {name}: {errs}", file=sys.stderr)
-            return 1
+            pos_failures.append(f"{name}: {errs}")
+    (out_dir / "control.log").write_text(
+        f"positive-control: {len(fixtures) - len(pos_failures)}/{len(fixtures)}\n"
+        + "\n".join(pos_failures)
+        + ("\n" if pos_failures else ""),
+        encoding="utf-8",
+    )
+    if pos_failures:
+        reason = f"positive control failed ({len(pos_failures)}/{len(fixtures)}): {pos_failures[0]}"
+        print(f"FAIL [positive] {pos_failures[0]}", file=sys.stderr)
+        write_outputs(
+            out_dir,
+            suite,
+            "fail",
+            True,
+            reason,
+            passed=len(fixtures) - len(pos_failures),
+            total=len(fixtures),
+            failed=len(pos_failures),
+            control_status="fail",
+            neg_control_status="not-run",
+        )
+        return 1
     print(f"PASS: positive control ({len(fixtures)} official openai-openapi schemas)")
 
     # Leg 2: Negative control (broken payloads MUST fail validation).
@@ -357,17 +730,84 @@ def main() -> int:
         ("DeleteFileResponse", {**fixtures["DeleteFileResponse"], "deleted": "yes"}),
         ("ErrorResponse", {"error": {"message": "missing fields"}}),
     ]
+    neg_rejected: list[str] = []
+    neg_missed: list[str] = []
     for name, bad_doc in negatives:
         errs = validate_schema(bad_doc, defs[name], defs)
-        if not errs:
-            print(f"FAIL [negative] {name} unexpectedly accepted malformed doc", file=sys.stderr)
-            return 1
+        if errs:
+            neg_rejected.append(f"{name}: rejected ({errs[0]})")
+        else:
+            neg_missed.append(f"{name}: unexpectedly accepted malformed doc")
+    (out_dir / "negative-control.log").write_text(
+        f"negative-control: {len(neg_rejected)}/{len(negatives)} rejected (must reject all)\n"
+        + "\n".join(neg_rejected + neg_missed)
+        + "\n",
+        encoding="utf-8",
+    )
+    if neg_missed:
+        reason = f"negative control accepted malformed payload: {neg_missed[0]}"
+        print(f"FAIL [negative] {neg_missed[0]}", file=sys.stderr)
+        write_outputs(
+            out_dir,
+            suite,
+            "fail",
+            True,
+            reason,
+            passed=len(neg_rejected),
+            total=len(negatives),
+            failed=len(neg_missed),
+            control_status="pass",
+            neg_control_status="not-red",
+        )
+        return 1
     print(f"PASS: negative control ({len(negatives)} malformed payloads rejected)")
 
-    # Leg 3: Loopback HTTP + optional official OpenAI SDK contract verification.
-    run_http_contract_leg(defs, fixtures)
-    print("CONFORMANCE VERDICT: PASS")
-    return 0
+    # Leg 3: Loopback HTTP CRUD + error-envelope + optional official OpenAI SDK contract check.
+    passed, total, failures, sdk_note = run_http_contract_leg(defs, fixtures)
+    (out_dir / "http-contract.log").write_text(
+        f"http-contract: {passed}/{total} ({sdk_note})\n"
+        + "\n".join(failures)
+        + ("\n" if failures else ""),
+        encoding="utf-8",
+    )
+    if total > 0 and passed == total and not failures:
+        reason = (
+            f"all three legs passed ({passed}/{total} HTTP contract [{sdk_note}], "
+            f"{len(fixtures)}/{len(fixtures)} positive control, "
+            f"negative control graded-red {len(negatives)}/{len(negatives)}) "
+            f"against pinned {SPEC_VERSION}{inputs_note}"
+        )
+        write_outputs(
+            out_dir,
+            suite,
+            "pass",
+            True,
+            reason,
+            passed=passed,
+            total=total,
+            failed=0,
+            control_status="pass",
+            neg_control_status="graded-red",
+        )
+        print(f"PASS: HTTP contract leg ({passed}/{total} checks)")
+        print("CONFORMANCE VERDICT: PASS")
+        return 0
+
+    reason = f"HTTP contract leg failed ({passed}/{total}): {'; '.join(failures[:4])}"
+    print(f"FAIL: {reason}", file=sys.stderr)
+    write_outputs(
+        out_dir,
+        suite,
+        "fail",
+        True,
+        reason,
+        passed=passed,
+        total=total,
+        failed=len(failures),
+        control_status="pass",
+        neg_control_status="graded-red",
+    )
+    return 1
 
 
 if __name__ == "__main__":
