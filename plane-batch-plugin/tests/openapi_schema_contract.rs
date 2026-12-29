@@ -473,3 +473,27 @@ fn r3_cov_provider_schema_constraints_and_anthropic_terminal_error_lines() {
             .expect("canceled/expired Anthropic line must match BatchRequestOutput schema");
     }
 }
+
+#[test]
+fn r4_red_provider_schema_rejects_empty_s3_bucket_and_bad_gemini_version() {
+    let provider_schema =
+        SchemaCheck::new(PROVIDER_SCHEMA.as_bytes()).expect("compile PROVIDER_SCHEMA");
+    for bad in [
+        &br#"{"s3_input_prefix":"s3://"}"#[..],
+        &br#"{"s3_output_prefix":"s3:///"}"#[..],
+        &br#"{"s3_output_prefix":"s3:///prefix"}"#[..],
+        &br#"{"gemini_api_version":"v1..beta"}"#[..],
+        &br#"{"gemini_api_version":"-v1"}"#[..],
+        &br#"{"gemini_api_version":"v1."}"#[..],
+        &br#"{"gemini_api_version":"v1@beta"}"#[..],
+    ] {
+        assert!(
+            provider_schema.validate(bad).is_err(),
+            "PROVIDER_SCHEMA must reject {}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    provider_schema
+        .validate(br#"{"gemini_api_version":"v1_beta.2-rc1","s3_input_prefix":"s3://bucket/in"}"#)
+        .expect("valid gemini_api_version and s3_input_prefix must pass PROVIDER_SCHEMA");
+}

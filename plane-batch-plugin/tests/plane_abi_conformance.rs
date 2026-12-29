@@ -32,7 +32,7 @@ use busbar_plane_batch::wire::{
 };
 use busbar_plane_batch::PLUGIN;
 use busbar_plugin_sdk::codes::route::METHOD_GET;
-use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::fail::{fact, refused};
 use busbar_plugin_sdk::ffi::host::OpenAnswer;
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::ffi::{Host, Status};
@@ -50,8 +50,8 @@ use busbar_plugin_sdk::host_side::scrub::Scrub;
 use busbar_plugin_sdk::json::{self, SchemaCheck};
 use busbar_plugin_sdk::plane::{self as p, tag as pt, PlaneReq, Target};
 use busbar_plugin_sdk::records::{
-    commit, tag as rtag, FactTextRec, Rec, RecPredRec, RecPutRec, Records, Reply, U32Rec, U64Rec,
-    Writer as _,
+    commit, tag as rtag, FactRec, FactTextRec, Rec, RecPredRec, RecPutRec, Records, Reply, U32Rec,
+    U64Rec, Writer as _,
 };
 use busbar_plugin_sdk::types::{Bytes, Pair, Slice, Str};
 use busbar_plugin_sdk::vocab::route1::{check_caller, Has};
@@ -2794,14 +2794,11 @@ fn r2_anthropic_and_gemini_endpoints_responses_fidelity_and_gemini_metadata() {
     let plane = open_plane(b"{}");
     let mut buf = HostPlane::buffer();
 
-    // 1. Refuse /v1/embeddings on Anthropic and Gemini
-    for (proto, up_name, model) in [
+    // 1. Refuse /v1/embeddings on Anthropic and Gemini locally before WORK_OPEN / chunk lookup
+    for (proto, up_name, _model) in [
         ("anthropic", "anth-main", "claude-sonnet-4-20250514"),
         ("gemini", "gem-main", "gemini-2.5-pro"),
     ] {
-        let emb_jsonl = format!(
-            r#"{{"custom_id":"e1","method":"POST","url":"/v1/embeddings","body":{{"model":"{model}","input":"hello"}}}}"#
-        );
         let fjson = make_file_rec_json(FileRecSpec {
             id: "file-emb",
             upstream_id: "file-emb",
@@ -2809,7 +2806,7 @@ fn r2_anthropic_and_gemini_endpoints_responses_fidelity_and_gemini_metadata() {
             protocol: proto,
             endpoint: "/v1/embeddings",
             chunk_count: 1,
-            bytes: emb_jsonl.len() as u64,
+            bytes: 64,
             inline_only: true,
             ..FileRecSpec::default()
         });
@@ -2818,23 +2815,19 @@ fn r2_anthropic_and_gemini_endpoints_responses_fidelity_and_gemini_metadata() {
         let (sess, _) = plane.request(&mut buf, &req, body).expect("create");
         let mut sess = sess.expect("session");
         let lp1 = encode_lookup_hits(&[(&file_key("file-emb"), &fjson)]);
-        let _ =
+        let ans =
             HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp1).expect("lp1");
-        let lp2 = encode_lookup_hits(&[(b"file_chunk:file-emb:0000", emb_jsonl.as_bytes())]);
-        let _ =
-            HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp2).expect("lp2");
-        let target = make_target(proto, model, up_name, "{}");
-        let up_ans = HostPlane::upstream(&mut sess, &mut buf, &target).expect("upstream answer");
+        let (st, rbody) = extract_response(ans.records());
         assert_eq!(
-            up_ans.status,
-            Status::REFUSED,
-            "{proto} must refuse /v1/embeddings"
+            st,
+            Some(400),
+            "{proto} must return HTTP 400 for /v1/embeddings before WORK_OPEN"
         );
-        assert_eq!(
-            up_ans.fail().map(|(code, _)| code),
-            Some(refused::R_INVALID),
-            "{proto} /v1/embeddings refusal must use R_INVALID"
-        );
+        let err: ErrorResponse = json::parse(&rbody).expect("err");
+        assert_eq!(err.error.code.as_deref(), Some("unsupported_endpoint"));
+        assert!(!ans.records().flatten().any(|r| r.tag == pt::WORK));
+        assert!(!ans.records().flatten().any(|r| r.tag == pt::FORWARD));
+        assert!(!ans.records().flatten().any(|r| r.tag == pt::LOOKUP));
         let _ = HostPlane::end(sess, &mut buf);
     }
 
@@ -6016,4 +6009,1829 @@ fn r3_cov_analyze_batch_jsonl_opts_streaming_and_strict_gates() {
         audited.pii_findings > 0,
         "streaming parser must count custom_id PII findings under PiiMode::Audit"
     );
+}
+
+fn unix_to_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn extract_fact_u64(recs: Records<'_>, key: u32) -> Option<u64> {
+    for rec in recs.flatten() {
+        if rec.tag == rtag::FACT {
+            if let Ok(f) = rec.pod::<FactRec>() {
+                if f.key == key {
+                    return Some(f.value);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_up_body(recs: Records<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for rec in recs.flatten() {
+        if rec.tag == pt::UP_BODY {
+            out.extend_from_slice(rec.body);
+        }
+    }
+    out
+}
+
+fn collect_ledgers(recs: Records<'_>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for rec in recs.flatten() {
+        if rec.tag == rtag::LEDGER {
+            if let Ok(l) = decode_ledger_row(rec.body) {
+                out.insert(l.thing.to_owned(), l.total_micros);
+            }
+        }
+    }
+    out
+}
+
+fn extract_audit_resource(recs: Records<'_>, verdict: u32, action: &str) -> Option<String> {
+    for rec in recs.flatten() {
+        if rec.tag != pt::AUDIT {
+            continue;
+        }
+        let Ok((head, tail)) = rec.pod_tail::<p::AuditRec>() else {
+            continue;
+        };
+        let alen = head.action_len as usize;
+        if head.verdict == verdict
+            && tail.get(..alen).and_then(|b| std::str::from_utf8(b).ok()) == Some(action)
+        {
+            return tail
+                .get(alen..)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned);
+        }
+    }
+    None
+}
+
+#[test]
+fn r4_red_f01_gemini_deferred_results_usage_settlement() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let gem_target = make_target(
+        "gemini",
+        "gemini-2.5-pro",
+        "gem-main",
+        r#"{"gemini_api_version":"v1"}"#,
+    );
+    let gem_results = concat!(
+        r#"{"key":"g1","response":{"responseId":"gr_def","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":8,"thoughtsTokenCount":4,"cachedContentTokenCount":5}}}"#,
+        "\n"
+    );
+
+    // (a) Recovery-first: Gemini batch without top-level usageMetadata must defer via UP_NEW.
+    let brec_r = json::to_vec(&json::json!({
+        "id": "batch_gem_def_r",
+        "upstream_id": "batches/gem_def_r",
+        "upstream_name": "gem-main",
+        "protocol": "gemini",
+        "work_ref": "wk_gem_def_r",
+        "input_file_id": "file-1",
+        "endpoint": "/v1/chat/completions",
+        "model": "gemini-2.5-pro",
+        "completion_window": "24h",
+        "status": "in_progress",
+        "created_at": 1767000000u64,
+        "request_counts": {"total": 1, "completed": 0, "failed": 0},
+        "usage_settled": false
+    }))
+    .expect("brec_r");
+    let rreq = make_req(
+        ROUTE_RECOVERY,
+        p::RQ_RECOVERY,
+        "GET",
+        "/_internal/batches/recover",
+        "batch_id=batch_gem_def_r",
+        &[],
+        "wk_gem_def_r",
+    );
+    let (sess, _) = plane.request(&mut buf, &rreq, b"").expect("recover");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&batch_key("batch_gem_def_r"), &brec_r)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let gem_done = br#"{"name":"batches/gem_def_r","metadata":{"state":"BATCH_STATE_SUCCEEDED","createTime":"2026-12-28T00:00:00Z","endTime":"2026-12-28T01:00:00Z","batchStats":{"requestCount":"1","successfulRequestCount":"1","failedRequestCount":"0"}},"response":{"responsesFile":"files/gem_out_def_r"}}"#;
+    let ans1 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem_done,
+    )
+    .expect("gem done");
+    assert!(
+        !ans1.records().flatten().any(|r| r.tag == pt::RUN_USAGE),
+        "Gemini recovery without top-level usageMetadata must defer RUN_USAGE"
+    );
+    assert!(
+        ans1.records().flatten().any(|r| r.tag == pt::UP_NEW),
+        "Gemini recovery must emit UP_NEW to fetch responsesFile"
+    );
+    assert!(
+        ans1.records().flatten().any(|r| r.tag == rtag::H_PATH
+            && r.text().ok() == Some("/download/v1/files/gem_out_def_r:download?alt=media")),
+        "Gemini recovery UP_NEW must use target gemini_api_version download path"
+    );
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd2");
+    let ans2 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem_results.as_bytes(),
+    )
+    .expect("gem results");
+    assert!(ans2.records().flatten().any(|r| r.tag == pt::RUN_USAGE));
+    let ledgers = collect_ledgers(ans2.records());
+    assert_eq!(ledgers.get("input").copied(), Some(15 * 1_000_000));
+    assert_eq!(ledgers.get("cache_read").copied(), Some(5 * 1_000_000));
+    assert_eq!(ledgers.get("output").copied(), Some(12 * 1_000_000));
+    assert_eq!(ledgers.get("batch_requests").copied(), Some(1_000_000));
+    let stored = extract_stores(ans2.records());
+    let settled: BatchRecord = json::parse(
+        stored
+            .get(&batch_key("batch_gem_def_r"))
+            .expect("batch stored"),
+    )
+    .expect("parse");
+    assert!(settled.usage_settled);
+    assert!(settled.usage.is_some());
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // (b) Download-first: Gemini batch_output download must check batch:<id> and settle RUN_USAGE.
+    let mut store: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let brec_df = json::to_vec(&json::json!({
+        "id": "batch_gem_df",
+        "upstream_id": "batches/gem_df",
+        "upstream_name": "gem-main",
+        "protocol": "gemini",
+        "work_ref": "wk_gem_df",
+        "input_file_id": "file-1",
+        "output_file_id": "file-out-batch_gem_df",
+        "endpoint": "/v1/chat/completions",
+        "model": "gemini-2.5-pro",
+        "completion_window": "24h",
+        "status": "completed",
+        "created_at": 1767000000u64,
+        "request_counts": {"total": 1, "completed": 1, "failed": 0},
+        "results_path": "files/gem_out_df",
+        "usage_settled": false
+    }))
+    .expect("brec_df");
+    let frec_df = json::to_vec(&json::json!({
+        "id": "file-out-batch_gem_df",
+        "upstream_id": "batches/gem_df",
+        "upstream_name": "gem-main",
+        "protocol": "gemini",
+        "filename": "batch_gem_df-output.jsonl",
+        "purpose": "batch_output",
+        "bytes": 0u64,
+        "sha256_hex": "",
+        "created_at": 1767000000u64,
+        "item_count": 1u64,
+        "primary_model": "gemini-2.5-pro",
+        "endpoint": "/v1/chat/completions",
+        "results_path": "files/gem_out_df",
+        "is_error_projection": false,
+        "batch_id": "batch_gem_df",
+        "work_ref": "wk_gem_df",
+        "usage_settled": false
+    }))
+    .expect("frec_df");
+    store.insert(batch_key("batch_gem_df"), brec_df.clone());
+    store.insert(file_key("file-out-batch_gem_df"), frec_df.clone());
+
+    let creq = make_req(
+        ROUTE_FILES_CONTENT,
+        0,
+        "GET",
+        "/v1/files/file-out-batch_gem_df/content",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &creq, b"").expect("content");
+    let mut sess = sess.expect("session");
+    let lp_f = encode_lookup_hits(&[(&file_key("file-out-batch_gem_df"), &frec_df)]);
+    let ans_f =
+        HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_f).expect("lp_f");
+    assert!(
+        ans_f.records().flatten().any(|r| r.tag == pt::LOOKUP),
+        "Gemini download-first must look up batch:<id>"
+    );
+    let lp_b = encode_lookup_hits(&[(&batch_key("batch_gem_df"), &brec_df)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_b).expect("lp_b");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ans_dl = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem_results.as_bytes(),
+    )
+    .expect("dl");
+    assert!(
+        ans_dl.records().flatten().any(|r| r.tag == pt::RUN_USAGE),
+        "Gemini download-first must settle RUN_USAGE"
+    );
+    apply_stores_and_commits(&mut store, ans_dl.records());
+    let settled_df: BatchRecord =
+        json::parse(store.get(&batch_key("batch_gem_df")).expect("batch df")).expect("parse");
+    assert!(settled_df.usage_settled);
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // (c) Zero-succeeded Gemini results must fail 502 with zero RUN_USAGE.
+    let (sess, _) = plane.request(&mut buf, &creq, b"").expect("content err");
+    let mut sess = sess.expect("session");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_f).expect("lp_f");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_b).expect("lp_b");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let err_only = b"{\"key\":\"g1\",\"status\":{\"code\":3,\"message\":\"bad\"}}\n";
+    let ans_err = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        err_only,
+    )
+    .expect("dl err");
+    let (st, _) = extract_response(ans_err.records());
+    assert_eq!(st, Some(502));
+    assert!(!ans_err.records().flatten().any(|r| r.tag == pt::RUN_USAGE));
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f02_corrupt_batch_record_in_file_content_lookup_fails_closed() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let frec = json::to_vec(&json::json!({
+        "id": "file-out-corrupt",
+        "upstream_id": "msgbatch_c",
+        "upstream_name": "anth-main",
+        "protocol": "anthropic",
+        "filename": "out.jsonl",
+        "purpose": "batch_output",
+        "bytes": 0u64,
+        "sha256_hex": "",
+        "created_at": 1767000000u64,
+        "item_count": 1u64,
+        "primary_model": "claude-sonnet-4-20250514",
+        "endpoint": "/v1/chat/completions",
+        "results_path": "/v1/messages/batches/msgbatch_c/results",
+        "is_error_projection": false,
+        "batch_id": "batch_corrupt",
+        "work_ref": "wk_corrupt",
+        "usage_settled": false
+    }))
+    .expect("frec");
+    let req = make_req(
+        ROUTE_FILES_CONTENT,
+        0,
+        "GET",
+        "/v1/files/file-out-corrupt/content",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &req, b"").expect("req");
+    let mut sess = sess.expect("session");
+    let lp_f = encode_lookup_hits(&[(&file_key("file-out-corrupt"), &frec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_f).expect("lp_f");
+    let lp_b = encode_lookup_hits(&[(&batch_key("batch_corrupt"), b"{corrupt-json")]);
+    let ans_b =
+        HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_b).expect("lp_b");
+    assert_eq!(
+        ans_b.status,
+        Status::FAILED,
+        "corrupt batch:<id> JSON during file content lookup must fail closed"
+    );
+    let _ = HostPlane::end(sess, &mut buf);
+}
+
+#[test]
+fn r4_red_f03_float_and_shadowed_output_token_caps_enforced() {
+    let limits = Limits {
+        max_estimated_tokens_per_batch: 500,
+        ..Limits::default()
+    };
+    let cases = [
+        br#"{"custom_id":"c1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":1e5}}"#.as_slice(),
+        br#"{"custom_id":"c2","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":100000.0}}"#.as_slice(),
+        br#"{"custom_id":"c3","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":1,"max_output_tokens":100000}}"#.as_slice(),
+        br#"{"custom_id":"c4","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"max_output_tokens":10,"n":1e2}}"#.as_slice(),
+    ];
+    for (idx, line) in cases.iter().enumerate() {
+        let mut payload = line.to_vec();
+        payload.push(b'\n');
+        assert!(
+            analyze_batch_jsonl_opts(&payload, &limits, false).is_err(),
+            "streaming case {idx} must exceed max_estimated_tokens_per_batch"
+        );
+        assert!(
+            analyze_batch_jsonl_opts(&payload, &limits, true).is_err(),
+            "DOM case {idx} must exceed max_estimated_tokens_per_batch"
+        );
+    }
+}
+
+#[test]
+fn r4_red_f04_projection_incomplete_for_unprojected_fields() {
+    for (label, raw) in [
+        (
+            "tools",
+            r#"{"custom_id":"1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","tools":[{"type":"function","function":{"name":"f","description":"secret"}}],"messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "body_metadata",
+            r#"{"custom_id":"2","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","metadata":{"note":"secret"},"messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "body_unknown",
+            r#"{"custom_id":"3","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","custom_extra":"secret","messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "msg_name",
+            r#"{"custom_id":"4","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","name":"alice@example.com","content":"hi"}]}}"#,
+        ),
+        (
+            "msg_refusal",
+            r#"{"custom_id":"5","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"assistant","content":"ok","refusal":"secret"}]}}"#,
+        ),
+    ] {
+        let item: BatchInputLine = json::parse_str(raw).expect(label);
+        let (_, complete) = build_conversation_projection(&[item]);
+        assert!(!complete, "{label} must mark projection incomplete");
+    }
+
+    let clean: BatchInputLine = json::parse_str(
+        r#"{"custom_id":"ok","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","temperature":0.2,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}}"#,
+    )
+    .expect("clean");
+    let (_, complete) = build_conversation_projection(&[clean]);
+    assert!(complete, "allowlisted clean item must remain complete");
+}
+
+#[test]
+fn r4_red_f05_non_batch_upload_enforces_pii_screening() {
+    let mut buf = HostPlane::buffer();
+    let blocker = open_plane(br#"{"limits":{"pii_screening_mode":"block"}}"#);
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-nb"),
+    }];
+    let ureq = make_req(ROUTE_FILES_UPLOAD, 0, "POST", "/v1/files", "", &hdrs, "");
+
+    // Filename PII blocked on user_data
+    let mp_fn = build_multipart("b-nb", "alice@example.com.txt", "user_data", b"clean");
+    let (sess, ans) = blocker.request(&mut buf, &ureq, &mp_fn).expect("fn block");
+    assert_eq!(extract_response(ans.records()).0, Some(400));
+    assert!(has_audit(
+        ans.records(),
+        p::AUDIT_REJECTED,
+        "batch.pii.blocked"
+    ));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+
+    // Content PII blocked on assistants
+    let mp_ct = build_multipart("b-nb", "notes.txt", "assistants", b"ssn 123-45-6789");
+    let (sess, ans) = blocker.request(&mut buf, &ureq, &mp_ct).expect("ct block");
+    assert_eq!(extract_response(ans.records()).0, Some(400));
+    assert!(has_audit(
+        ans.records(),
+        p::AUDIT_REJECTED,
+        "batch.pii.blocked"
+    ));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+
+    // Non-UTF-8 binary blocked under Block and Redact
+    let mp_bin = build_multipart("b-nb", "img.bin", "vision", b"\xff\xfe\x00\x01");
+    let (sess, ans) = blocker
+        .request(&mut buf, &ureq, &mp_bin)
+        .expect("bin block");
+    assert_eq!(extract_response(ans.records()).0, Some(400));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+
+    let redactor = open_plane(br#"{"limits":{"pii_screening_mode":"redact"}}"#);
+    let (sess, ans) = redactor.request(&mut buf, &ureq, &mp_bin).expect("bin red");
+    assert_eq!(extract_response(ans.records()).0, Some(400));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+
+    // Redact mode redacts UTF-8 non-batch content before forwarding
+    let mp_red = build_multipart("b-nb", "notes.txt", "user_data", b"mail alice@example.com");
+    let (sess, ans) = redactor.request(&mut buf, &ureq, &mp_red).expect("red");
+    assert!(has_audit(
+        ans.records(),
+        p::AUDIT_APPLIED,
+        "batch.pii.redacted"
+    ));
+    let mut sess = sess.expect("session");
+    let target = make_target("openai", "gpt-4o-mini", "openai-primary", "{}");
+    let up_ans = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let sent = String::from_utf8_lossy(&collect_up_body(up_ans.records())).into_owned();
+    assert!(sent.contains("[REDACTED:EMAIL]"));
+    assert!(!sent.contains("alice@example.com"));
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // Audit mode emits batch.pii.audited on non-batch upload
+    let auditor = open_plane(br#"{"limits":{"pii_screening_mode":"audit"}}"#);
+    let (sess, ans) = auditor.request(&mut buf, &ureq, &mp_ct).expect("audit");
+    assert!(has_audit(
+        ans.records(),
+        p::AUDIT_APPLIED,
+        "batch.pii.audited"
+    ));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+}
+
+#[test]
+fn r4_red_f06_unknown_anthropic_and_bedrock_status_fail_closed() {
+    let ctx = BatchResponseCtx {
+        busbar_batch_id: "batch_st",
+        input_file_id: "file-1",
+        endpoint: "/v1/chat/completions",
+        model: Some("m"),
+        completion_window: "24h",
+        metadata: None,
+        now_s: 1767000000,
+    };
+    assert!(
+        translate_batch_response(
+            "anthropic",
+            &ctx,
+            br#"{"id":"msgbatch_u","processing_status":"mystery_state","request_counts":{}}"#,
+        )
+        .is_err(),
+        "unknown Anthropic processing_status must fail closed"
+    );
+    assert!(
+        translate_batch_response(
+            "bedrock",
+            &ctx,
+            br#"{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/u","status":"MysteryState"}"#,
+        )
+        .is_err(),
+        "unknown Bedrock status must fail closed"
+    );
+    assert!(
+        translate_batch_response(
+            "bedrock",
+            &ctx,
+            br#"{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/u","status":42}"#,
+        )
+        .is_err(),
+        "non-string Bedrock status must fail closed"
+    );
+    let omitted = translate_batch_response(
+        "bedrock",
+        &ctx,
+        br#"{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/u"}"#,
+    )
+    .expect("absent status defaults to Submitted");
+    assert_eq!(omitted.batch.status, BatchStatus::Validating);
+}
+
+#[test]
+fn r4_red_f08_gemini_rq_project_prefix_plus_suffix_and_raw_cap() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-f08"),
+    }];
+    let req = make_req(
+        ROUTE_FILES_UPLOAD,
+        p::RQ_PROJECT,
+        "POST",
+        "/v1/files",
+        "",
+        &hdrs,
+        "",
+    );
+
+    // 1. Line 0 small + line 1 > MAX_PROJECTION_BYTES: Gemini must translate both prefix and suffix.
+    let big_msg = "x".repeat(MAX_PROJECTION_BYTES + 4096);
+    let jsonl = format!(
+        "{}\n{{\"custom_id\":\"p2\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{{\"model\":\"gemini-2.5-pro\",\"messages\":[{{\"role\":\"user\",\"content\":\"{big_msg}\"}}]}}}}\n",
+        r#"{"custom_id":"p1","method":"POST","url":"/v1/chat/completions","body":{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"small"}]}}"#,
+    );
+    let mp = build_multipart("b-f08", "g.jsonl", "batch", jsonl.as_bytes());
+    let (sess, ans) = plane.request(&mut buf, &req, &mp).expect("upload");
+    assert_eq!(
+        extract_fact_u64(ans.records(), fact::PJ_TEXT_COMPLETE),
+        Some(0)
+    );
+    let mut sess = sess.expect("session");
+    let gem_target = make_target("gemini", "gemini-2.5-pro", "gem-main", "{}");
+    let up_ans = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("gem up");
+    let sent = collect_up_body(up_ans.records());
+    let sent_str = String::from_utf8(sent).expect("utf8");
+    let lines: Vec<&str> = sent_str.lines().collect();
+    assert_eq!(lines.len(), 2, "both prefix and suffix must be translated");
+    assert!(lines[0].contains("\"key\":\"p1\""));
+    assert!(lines[1].contains("\"key\":\"p2\""));
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // 2. Huge non-projected raw field (> MAX_PROJECTION_BYTES) flips PJ_TEXT_COMPLETE to 0.
+    let pad = "z".repeat(MAX_PROJECTION_BYTES + 4096);
+    let pad_jsonl = format!(
+        r#"{{"custom_id":"pad1","method":"POST","url":"/v1/chat/completions","body":{{"model":"gpt-4o-mini","pad":"{pad}","messages":[{{"role":"user","content":"hi"}}]}}}}"#,
+    ) + "\n";
+    let mp_pad = build_multipart("b-f08", "pad.jsonl", "batch", pad_jsonl.as_bytes());
+    let (sess, ans) = plane.request(&mut buf, &req, &mp_pad).expect("pad upload");
+    assert_eq!(
+        extract_fact_u64(ans.records(), fact::PJ_TEXT_COMPLETE),
+        Some(0),
+        "raw bytes exceeding MAX_PROJECTION_BYTES must flip retain_open=false and complete=0"
+    );
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+}
+
+#[test]
+fn r4_red_f09_openai_response_bounds_and_bedrock_model_bound() {
+    let ctx = BatchResponseCtx {
+        busbar_batch_id: "batch_b",
+        input_file_id: "file-1",
+        endpoint: "/v1/chat/completions",
+        model: Some("gpt-4o-mini"),
+        completion_window: "24h",
+        metadata: None,
+        now_s: 1767000000,
+    };
+    let long_model = "m".repeat(1000);
+    let tampered = format!(
+        r#"{{"id":"batch_up","object":"batch","endpoint":"/v1/evil","model":"{long_model}","errors":null,"input_file_id":"file-1","completion_window":"99h","status":"validating","output_file_id":null,"error_file_id":null,"created_at":1,"in_progress_at":null,"expires_at":null,"finalizing_at":null,"completed_at":null,"failed_at":null,"expired_at":null,"cancelling_at":null,"cancelled_at":null,"request_counts":{{"total":1,"completed":0,"failed":0}},"metadata":null}}"#
+    );
+    let tr = translate_batch_response("openai", &ctx, tampered.as_bytes()).expect("translate");
+    assert_eq!(tr.batch.endpoint, "/v1/chat/completions");
+    assert_eq!(tr.batch.completion_window, "24h");
+    assert!(tr.batch.model.as_deref().is_some_and(|m| m.len() <= 256));
+
+    let mut meta = BTreeMap::new();
+    for i in 0..17 {
+        meta.insert(format!("k{i}"), String::from("v"));
+    }
+    let bad_meta = json::to_vec(&json::json!({
+        "id": "batch_up2",
+        "object": "batch",
+        "endpoint": "/v1/chat/completions",
+        "errors": null,
+        "input_file_id": "file-1",
+        "completion_window": "24h",
+        "status": "validating",
+        "output_file_id": null,
+        "error_file_id": null,
+        "created_at": 1,
+        "in_progress_at": null,
+        "expires_at": null,
+        "finalizing_at": null,
+        "completed_at": null,
+        "failed_at": null,
+        "expired_at": null,
+        "cancelling_at": null,
+        "cancelled_at": null,
+        "request_counts": {"total": 1, "completed": 0, "failed": 0},
+        "metadata": meta
+    }))
+    .expect("bad_meta");
+    assert!(
+        translate_batch_response("openai", &ctx, &bad_meta).is_err(),
+        "oversized upstream metadata (>16 pairs) must fail"
+    );
+
+    let bed_long = format!(
+        r#"{{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/b1","status":"Submitted","modelId":"{long_model}"}}"#
+    );
+    let bed_tr = translate_batch_response("bedrock", &ctx, bed_long.as_bytes()).expect("bed");
+    assert!(bed_tr
+        .batch
+        .model
+        .as_deref()
+        .is_some_and(|m| m.len() <= 256));
+}
+
+#[test]
+fn r4_red_f10_recover_results_does_not_overwrite_file_record() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let anth_target = make_target("anthropic", "claude-sonnet-4-20250514", "anth-main", "{}");
+    let brec = json::to_vec(&json::json!({
+        "id": "batch_f10",
+        "upstream_id": "msgbatch_f10",
+        "upstream_name": "anth-main",
+        "protocol": "anthropic",
+        "work_ref": "wk_f10",
+        "input_file_id": "file-1",
+        "endpoint": "/v1/chat/completions",
+        "model": "claude-sonnet-4-20250514",
+        "completion_window": "24h",
+        "status": "in_progress",
+        "created_at": 1767000000u64,
+        "request_counts": {"total": 1, "completed": 0, "failed": 0},
+        "usage_settled": false
+    }))
+    .expect("brec");
+    let rreq = make_req(
+        ROUTE_RECOVERY,
+        p::RQ_RECOVERY,
+        "GET",
+        "/_internal/batches/recover",
+        "batch_id=batch_f10",
+        &[],
+        "wk_f10",
+    );
+    let (sess, _) = plane.request(&mut buf, &rreq, b"").expect("recover");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&batch_key("batch_f10"), &brec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &anth_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ended = br#"{"id":"msgbatch_f10","processing_status":"ended","request_counts":{"processing":0,"succeeded":1,"errored":0,"canceled":0,"expired":0},"created_at":"2026-12-28T00:00:00Z","ended_at":"2026-12-28T01:00:00Z","results_url":"https://api.anthropic.com/v1/messages/batches/msgbatch_f10/results"}"#;
+    let _ = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        ended,
+    )
+    .expect("ended");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd2");
+    let res_line = concat!(
+        r#"{"custom_id":"a1","result":{"type":"succeeded","message":{"id":"msg_10","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}}}"#,
+        "\n"
+    );
+    let ans2 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        res_line.as_bytes(),
+    )
+    .expect("results");
+    assert!(
+        !ans2.records().flatten().any(|r| r.tag == pt::COMMIT),
+        "handle_recover_results_response must not blindly overwrite file:<out_id> via COMMIT"
+    );
+    assert!(
+        !extract_stores(ans2.records()).contains_key(&file_key("file-out-batch_f10")),
+        "handle_recover_results_response must not overwrite file:<out_id> via STORE"
+    );
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f11_recover_upstream_deferred_skips_redundant_batch_store() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let anth_target = make_target("anthropic", "claude-sonnet-4-20250514", "anth-main", "{}");
+    let created = parse_rfc3339_to_unix("2026-12-28T00:00:00Z").expect("created");
+    let expires = parse_rfc3339_to_unix("2026-12-29T00:00:00Z").expect("expires");
+    let ended_at = parse_rfc3339_to_unix("2026-12-28T01:00:00Z").expect("ended");
+    let brec = json::to_vec(&json::json!({
+        "id": "batch_f11",
+        "upstream_id": "msgbatch_f11",
+        "upstream_name": "anth-main",
+        "protocol": "anthropic",
+        "work_ref": "wk_f11",
+        "input_file_id": "file-1",
+        "output_file_id": "file-out-batch_f11",
+        "endpoint": "/v1/chat/completions",
+        "model": "claude-sonnet-4-20250514",
+        "completion_window": "24h",
+        "status": "completed",
+        "created_at": created,
+        "in_progress_at": created,
+        "expires_at": expires,
+        "completed_at": ended_at,
+        "request_counts": {"total": 1, "completed": 1, "failed": 0},
+        "results_path": "/v1/messages/batches/msgbatch_f11/results",
+        "usage_settled": false
+    }))
+    .expect("brec");
+    let rreq = make_req(
+        ROUTE_RECOVERY,
+        p::RQ_RECOVERY,
+        "GET",
+        "/_internal/batches/recover",
+        "batch_id=batch_f11",
+        &[],
+        "wk_f11",
+    );
+    let (sess, _) = plane.request(&mut buf, &rreq, b"").expect("recover");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&batch_key("batch_f11"), &brec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &anth_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ended = br#"{"id":"msgbatch_f11","processing_status":"ended","request_counts":{"processing":0,"succeeded":1,"errored":0,"canceled":0,"expired":0},"created_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-29T00:00:00Z","ended_at":"2026-12-28T01:00:00Z","results_url":"https://api.anthropic.com/v1/messages/batches/msgbatch_f11/results"}"#;
+    let ans1 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        ended,
+    )
+    .expect("ended");
+    assert!(ans1.records().flatten().any(|r| r.tag == pt::UP_NEW));
+    assert!(
+        !extract_stores(ans1.records()).contains_key(&batch_key("batch_f11")),
+        "unchanged batch:<id> must not be overwritten during deferred RecoverUpstream"
+    );
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f12_gemini_thought_parts_excluded_from_content() {
+    let gem = concat!(
+        r#"{"key":"t1","response":{"responseId":"r1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"parts":[{"thought":true,"text":"internal scratch"},{"text":"final answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4,"thoughtsTokenCount":2}}}"#,
+        "\n"
+    );
+    let (ok_jsonl, _, _) =
+        translate_gemini_results_jsonl(gem.as_bytes(), "gemini-2.5-pro").expect("translate");
+    let val: json::Value =
+        json::parse_str(std::str::from_utf8(&ok_jsonl).expect("utf8").trim()).expect("json");
+    let content = val
+        .get("response")
+        .and_then(|r| r.get("body"))
+        .and_then(|b| b.get("choices"))
+        .and_then(json::Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(json::Value::as_str);
+    assert_eq!(content, Some("final answer"));
+}
+
+#[test]
+fn r4_red_f13_responses_endpoint_usage_includes_token_details() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+
+    for (proto, up_name, model, raw, want_cached, want_reason) in [
+        (
+            "anthropic",
+            "anth-main",
+            "claude-sonnet-4-20250514",
+            concat!(
+                r#"{"custom_id":"r1","result":{"type":"succeeded","message":{"id":"msg_u","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":6}}}}"#,
+                "\n"
+            ),
+            4u64,
+            0u64,
+        ),
+        (
+            "gemini",
+            "gem-main",
+            "gemini-2.5-pro",
+            concat!(
+                r#"{"key":"r1","response":{"responseId":"g_u","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":2}}}"#,
+                "\n"
+            ),
+            3u64,
+            2u64,
+        ),
+    ] {
+        let fid = format!("file-resp-{proto}");
+        let frec = make_file_rec_json(FileRecSpec {
+            id: &fid,
+            upstream_id: if proto == "gemini" {
+                "files/g_u"
+            } else {
+                "msgbatch_u"
+            },
+            upstream_name: up_name,
+            protocol: proto,
+            purpose: "batch_output",
+            endpoint: "/v1/responses",
+            bytes: 0,
+            results_path: if proto == "gemini" {
+                Some("files/g_u")
+            } else {
+                Some("/v1/messages/batches/msgbatch_u/results")
+            },
+            ..FileRecSpec::default()
+        });
+        let path = format!("/v1/files/{fid}/content");
+        let req = make_req(ROUTE_FILES_CONTENT, 0, "GET", &path, "", &[], "");
+        let (sess, _) = plane.request(&mut buf, &req, b"").expect("req");
+        let mut sess = sess.expect("session");
+        let lp = encode_lookup_hits(&[(&file_key(&fid), &frec)]);
+        let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+        let target = make_target(proto, model, up_name, "{}");
+        let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+        let _ =
+            HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+        let ans = HostPlane::piece(
+            &mut sess,
+            &mut buf,
+            p::FROM_UPSTREAM,
+            p::P_BODY | p::P_END,
+            raw.as_bytes(),
+        )
+        .expect("body");
+        let (st, rbody) = extract_response(ans.records());
+        assert_eq!(st, Some(200));
+        let line: json::Value =
+            json::parse_str(std::str::from_utf8(&rbody).expect("utf8").trim()).expect("line");
+        let usage = line
+            .get("response")
+            .and_then(|r| r.get("body"))
+            .and_then(|b| b.get("usage"))
+            .expect("usage");
+        assert_eq!(
+            usage
+                .get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(json::Value::as_u64),
+            Some(want_cached),
+            "{proto} responses cached_tokens"
+        );
+        assert_eq!(
+            usage
+                .get("output_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(json::Value::as_u64),
+            Some(want_reason),
+            "{proto} responses reasoning_tokens"
+        );
+        let _ = HostPlane::end(sess, &mut buf).expect("end");
+    }
+}
+
+#[test]
+fn r4_red_f14_jsonl_accepts_bedrock_arn_model_id() {
+    let arn_jsonl = br#"{"custom_id":"b1","method":"POST","url":"/v1/chat/completions","body":{"model":"arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-3-5-sonnet-20241022-v2:0","messages":[{"role":"user","content":"hi"}]}}
+"#;
+    assert!(
+        analyze_batch_jsonl_opts(arn_jsonl, &Limits::default(), false).is_ok(),
+        "streaming parser must accept Bedrock ARN modelId"
+    );
+    assert!(
+        analyze_batch_jsonl_opts(arn_jsonl, &Limits::default(), true).is_ok(),
+        "DOM parser must accept Bedrock ARN modelId"
+    );
+    let bad = br#"{"custom_id":"b2","method":"POST","url":"/v1/chat/completions","body":{"model":"arn:aws/../bad","messages":[{"role":"user","content":"hi"}]}}
+"#;
+    assert!(analyze_batch_jsonl_opts(bad, &Limits::default(), false).is_err());
+    assert!(analyze_batch_jsonl_opts(bad, &Limits::default(), true).is_err());
+}
+
+#[test]
+fn r4_red_f15_provider_options_rejects_empty_s3_bucket_and_bad_gemini_version() {
+    for raw in [
+        r#"{"s3_input_prefix":"s3://"}"#,
+        r#"{"s3_output_prefix":"s3:///"}"#,
+        r#"{"s3_output_prefix":"s3:///prefix"}"#,
+        r#"{"gemini_api_version":"v1..beta"}"#,
+        r#"{"gemini_api_version":"-v1"}"#,
+        r#"{"gemini_api_version":"v1."}"#,
+    ] {
+        assert!(
+            ProviderOptions::parse(raw).is_err(),
+            "ProviderOptions::parse must reject {raw}"
+        );
+    }
+    assert!(ProviderOptions::parse(
+        r#"{"gemini_api_version":"v1_beta.2-rc1","s3_input_prefix":"s3://bkt/in"}"#
+    )
+    .is_ok());
+}
+
+#[test]
+fn r4_red_f16_output_expires_after_applied_to_result_files() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let target = make_target("openai", "gpt-4o-mini", "openai-primary", "{}");
+    let frec = make_file_rec_json(FileRecSpec {
+        id: "file-exp16",
+        upstream_id: "file-exp16",
+        ..FileRecSpec::default()
+    });
+    let req = make_req(ROUTE_BATCHES_CREATE, 0, "POST", "/v1/batches", "", &[], "");
+    let body = br#"{"input_file_id":"file-exp16","endpoint":"/v1/chat/completions","completion_window":"24h","output_expires_after":{"anchor":"created_at","seconds":7200}}"#;
+    let (sess, _) = plane.request(&mut buf, &req, body).expect("req");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&file_key("file-exp16"), &frec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let resp = br#"{"id":"batch_exp16_up","object":"batch","endpoint":"/v1/chat/completions","model":"gpt-4o-mini","errors":null,"input_file_id":"file-exp16","completion_window":"24h","status":"completed","output_file_id":"file-out-16","error_file_id":"file-err-16","created_at":1767000000,"in_progress_at":1767000001,"expires_at":1767086400,"finalizing_at":null,"completed_at":1767000010,"failed_at":null,"expired_at":null,"cancelling_at":null,"cancelled_at":null,"request_counts":{"total":2,"completed":1,"failed":1},"metadata":null}"#;
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        resp,
+    )
+    .expect("resp");
+    let stores = extract_stores(ans.records());
+    for fid in ["file-out-16", "file-err-16"] {
+        let fr: FileRecord = json::parse(stores.get(&file_key(fid)).expect(fid)).expect("parse");
+        let exp = fr.expires_at.expect("expires_at");
+        assert_eq!(
+            exp - fr.created_at,
+            7200,
+            "{fid} must use output_expires_after seconds"
+        );
+    }
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f17_upload_clamps_store_ttl_and_gemini_expiration_time() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-f17"),
+    }];
+    let ureq = make_req(ROUTE_FILES_UPLOAD, 0, "POST", "/v1/files", "", &hdrs, "");
+
+    // Capture current plugin clock via a baseline Gemini upload.
+    let mp = build_multipart("b-f17", "a.txt", "user_data", b"hello");
+    let (sess, _) = plane.request(&mut buf, &ureq, &mp).expect("base");
+    let mut sess = sess.expect("session");
+    let gem_target = make_target("gemini", "gemini-2.5-pro", "gem-main", "{}");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ans0 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        br#"{"file":{"name":"files/g0"}}"#,
+    )
+    .expect("ans0");
+    let (_, b0) = extract_response(ans0.records());
+    let f0: OpenAIFile = json::parse(&b0).expect("f0");
+    let now = f0.created_at;
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    let target_exp = now + 7200;
+    let exp_rfc = unix_to_rfc3339(target_exp);
+    let (sess, _) = plane.request(&mut buf, &ureq, &mp).expect("gem exp");
+    let mut sess = sess.expect("session");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let gem_body = format!(r#"{{"file":{{"name":"files/g1","expirationTime":"{exp_rfc}"}}}}"#);
+    let ans1 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem_body.as_bytes(),
+    )
+    .expect("ans1");
+    let (_, b1) = extract_response(ans1.records());
+    let f1: OpenAIFile = json::parse(&b1).expect("f1");
+    assert_eq!(f1.expires_at, Some(target_exp));
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // OpenAI upload with shorter expires_at clamps STORE ttl_s.
+    let (sess, _) = plane.request(&mut buf, &ureq, &mp).expect("oai exp");
+    let mut sess = sess.expect("session");
+    let oai_target = make_target("openai", "gpt-4o-mini", "openai-primary", "{}");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &oai_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let oai_body = format!(
+        r#"{{"id":"file-oai-exp","object":"file","bytes":5,"created_at":{now},"expires_at":{target_exp},"filename":"a.txt","purpose":"user_data","status":"processed"}}"#
+    );
+    let ans2 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        oai_body.as_bytes(),
+    )
+    .expect("ans2");
+    let ttl_s = ans2.records().flatten().find_map(|rec| {
+        if rec.tag == pt::STORE {
+            rec.pod_tail::<p::StoreRec>().ok().map(|(h, _)| h.ttl_s)
+        } else {
+            None
+        }
+    });
+    assert!(
+        ttl_s.is_some_and(|t| t <= 7200),
+        "OpenAI upload STORE TTL must clamp to upstream expires_at, got {ttl_s:?}"
+    );
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f18_metadata_redact_collision_and_post_redaction_size_limit() {
+    let redactor = open_plane(br#"{"limits":{"pii_screening_mode":"redact"}}"#);
+    let mut buf = HostPlane::buffer();
+    let req = make_req(ROUTE_BATCHES_CREATE, 0, "POST", "/v1/batches", "", &[], "");
+
+    let collide = br#"{"input_file_id":"file-1","endpoint":"/v1/chat/completions","completion_window":"24h","metadata":{"a@example.com":"1","b@example.com":"2"}}"#;
+    let (sess, ans) = redactor.request(&mut buf, &req, collide).expect("collide");
+    let (st, rbody) = extract_response(ans.records());
+    assert_eq!(st, Some(400));
+    let err: ErrorResponse = json::parse(&rbody).expect("err");
+    assert_eq!(err.error.code.as_deref(), Some("pii_policy_violation"));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+
+    let long_val = format!("{} a@b.co", "v".repeat(504));
+    let overflow = json::to_vec(&json::json!({
+        "input_file_id": "file-1",
+        "endpoint": "/v1/chat/completions",
+        "completion_window": "24h",
+        "metadata": {"note": long_val}
+    }))
+    .expect("overflow");
+    let (sess, ans) = redactor
+        .request(&mut buf, &req, &overflow)
+        .expect("overflow");
+    let (st, rbody) = extract_response(ans.records());
+    assert_eq!(st, Some(400));
+    let err: ErrorResponse = json::parse(&rbody).expect("err");
+    assert_eq!(err.error.code.as_deref(), Some("pii_policy_violation"));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+}
+
+#[test]
+fn r4_red_f19_multipart_part_content_type_strict_rfc9110() {
+    for bad_ct in [
+        "notamimetype".to_owned(),
+        format!("application/{}", "a".repeat(120)),
+        "application/json; name=evil".to_owned(),
+        "application/json; charset=utf-8; extra=1".to_owned(),
+    ] {
+        let body = format!(
+            "--b1\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
+             --b1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jsonl\"\r\nContent-Type: {bad_ct}\r\n\r\n{{}}\r\n\
+             --b1--\r\n"
+        );
+        assert!(
+            parse_file_upload("multipart/form-data; boundary=b1", body.as_bytes()).is_err(),
+            "part Content-Type `{bad_ct}` must be rejected"
+        );
+    }
+    for good_ct in [
+        "application/jsonl",
+        "text/plain; charset=utf-8",
+        "application/json; charset=\"UTF-8\"",
+    ] {
+        let body = format!(
+            "--b1\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
+             --b1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jsonl\"\r\nContent-Type: {good_ct}\r\n\r\n{{}}\r\n\
+             --b1--\r\n"
+        );
+        assert!(
+            parse_file_upload("multipart/form-data; boundary=b1", body.as_bytes()).is_ok(),
+            "valid part Content-Type `{good_ct}` must pass"
+        );
+    }
+}
+
+#[test]
+fn r4_red_f20_upstream_invalid_provider_options_declines_attempt() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let mp = build_multipart("b-f20", "a.txt", "user_data", b"hi");
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-f20"),
+    }];
+    let req = make_req(ROUTE_FILES_UPLOAD, 0, "POST", "/v1/files", "", &hdrs, "");
+    let (sess, _) = plane.request(&mut buf, &req, &mp).expect("req");
+    let mut sess = sess.expect("session");
+    let bad_target = make_target(
+        "bedrock",
+        "claude",
+        "bed-bad",
+        r#"{"bedrock_role_arn":"not-valid"}"#,
+    );
+    let up_ans = HostPlane::upstream(&mut sess, &mut buf, &bad_target).expect("decline");
+    assert_eq!(
+        up_ans.status,
+        Status::OK,
+        "invalid ProviderOptions must decline attempt rather than aborting failover with R_CONFIG"
+    );
+    let declined = up_ans.records().flatten().any(|rec| {
+        if rec.tag == pt::ATTEMPT {
+            rec.pod_tail::<p::AttemptRec>()
+                .is_ok_and(|(h, _)| h.verdict == p::ATT_DECLINE && h.class == p::FC_RETRY_ELSEWHERE)
+        } else {
+            false
+        }
+    });
+    assert!(declined, "must emit ATT_DECLINE with FC_RETRY_ELSEWHERE");
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f21_normalize_upstream_error_redacts_arn_s3_and_truncates() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let mp = build_multipart("b-f21", "a.txt", "user_data", b"hi");
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-f21"),
+    }];
+    let req = make_req(ROUTE_FILES_UPLOAD, 0, "POST", "/v1/files", "", &hdrs, "");
+    let (sess, _) = plane.request(&mut buf, &req, &mp).expect("req");
+    let mut sess = sess.expect("session");
+    let target = make_target("gemini", "gemini-2.5-pro", "gem-main", "{}");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let head = encode_up_head(400);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let raw_msg = format!(
+        "denied role arn:aws:iam::123456789012:role/SecretRole bucket s3://secret-bkt/key.jsonl {}",
+        "x".repeat(2048)
+    );
+    let err_json = json::to_vec(&json::json!({"error": {"message": raw_msg}})).expect("err");
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        &err_json,
+    )
+    .expect("err body");
+    let (st, rbody) = extract_response(ans.records());
+    assert_eq!(st, Some(400));
+    let err: ErrorResponse = json::parse(&rbody).expect("err");
+    assert!(err.error.message.contains("[redacted]"));
+    assert!(!err.error.message.contains("arn:"));
+    assert!(!err.error.message.contains("s3://"));
+    assert!(err.error.message.len() <= 1024);
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f22_rewrite_empty_items_rejects_invalid_conversation() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let mp = build_multipart("b-f22", "a.txt", "user_data", b"hi");
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-f22"),
+    }];
+    let req = make_req(
+        ROUTE_FILES_UPLOAD,
+        p::RQ_PROJECT,
+        "POST",
+        "/v1/files",
+        "",
+        &hdrs,
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &req, &mp).expect("req");
+    let mut sess = sess.expect("session");
+    let bad = HostPlane::rewrite(&mut sess, &mut buf, b"not json").expect("rw bad");
+    assert_eq!(bad.status, Status::REFUSED);
+    let mismatch = HostPlane::rewrite(
+        &mut sess,
+        &mut buf,
+        br#"{"messages":[{"role":"user","content":"injected"}]}"#,
+    )
+    .expect("rw mismatch");
+    assert_eq!(mismatch.status, Status::REFUSED);
+    let ok = HostPlane::rewrite(&mut sess, &mut buf, br#"{"messages":[]}"#).expect("rw ok");
+    assert_eq!(ok.status, Status::OK);
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f23_encode_batch_record_keeps_prefix_of_large_errors() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let target = make_target("openai", "gpt-4o-mini", "openai-primary", "{}");
+    let prev = json::to_vec(&json::json!({
+        "id": "batch_f23",
+        "upstream_id": "batch_f23_up",
+        "upstream_name": "openai-primary",
+        "protocol": "openai",
+        "input_file_id": "file-1",
+        "endpoint": "/v1/chat/completions",
+        "completion_window": "24h",
+        "status": "validating",
+        "created_at": 1767000000u64,
+        "request_counts": {"total": 32, "completed": 0, "failed": 0},
+        "usage_settled": false
+    }))
+    .expect("prev");
+    let ctrl_msg = "\x01".repeat(1024);
+    let errors_data: Vec<json::Value> = (0..32)
+        .map(|i| {
+            json::json!({
+                "code": "invalid_request",
+                "message": ctrl_msg,
+                "param": "body",
+                "line": i + 1
+            })
+        })
+        .collect();
+    let resp = json::to_vec(&json::json!({
+        "id": "batch_f23_up",
+        "object": "batch",
+        "endpoint": "/v1/chat/completions",
+        "errors": {"object": "list", "data": errors_data},
+        "input_file_id": "file-1",
+        "completion_window": "24h",
+        "status": "failed",
+        "output_file_id": null,
+        "error_file_id": null,
+        "created_at": 1767000000u64,
+        "in_progress_at": null,
+        "expires_at": null,
+        "finalizing_at": null,
+        "completed_at": null,
+        "failed_at": 1767000010u64,
+        "expired_at": null,
+        "cancelling_at": null,
+        "cancelled_at": null,
+        "request_counts": {"total": 32, "completed": 0, "failed": 32},
+        "metadata": null
+    }))
+    .expect("resp");
+
+    let req = make_req(
+        ROUTE_BATCHES_GET,
+        0,
+        "GET",
+        "/v1/batches/batch_f23",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &req, b"").expect("get");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&batch_key("batch_f23"), &prev)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        &resp,
+    )
+    .expect("poll");
+    let stores = extract_stores(ans.records());
+    let bbytes = stores.get(&batch_key("batch_f23")).expect("batch stored");
+    assert!(bbytes.len() <= 56 * 1024);
+    let brec: BatchRecord = json::parse(bbytes).expect("BatchRecord");
+    let errs = brec
+        .errors
+        .expect("errors prefix must be retained instead of wiped to None");
+    assert!(!errs.data.is_empty() && errs.data.len() < 32);
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f24_gemini_results_missing_or_empty_key_rejected() {
+    assert!(
+        translate_gemini_results_jsonl(
+            br#"{"response":{"candidates":[]}}
+"#,
+            "gemini-2.5-pro",
+        )
+        .is_err(),
+        "Gemini result line missing `key` must fail closed"
+    );
+    assert!(
+        translate_gemini_results_jsonl(
+            br#"{"key":"","status":{"code":3,"message":"err"}}
+"#,
+            "gemini-2.5-pro",
+        )
+        .is_err(),
+        "Gemini result line with empty `key` must fail closed"
+    );
+}
+
+#[test]
+fn r4_red_f25_anthropic_invalid_items_rejected_before_work_open() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let bad_jsonl = br#"{"custom_id":"bad id!","method":"POST","url":"/v1/chat/completions","body":{"model":"claude-sonnet-4-20250514","messages":[{"role":"user","content":"hi"}]}}
+"#;
+    let fjson = make_file_rec_json(FileRecSpec {
+        id: "file-anth-bad",
+        upstream_id: "file-anth-bad",
+        upstream_name: "anth-main",
+        protocol: "anthropic",
+        chunk_count: 1,
+        bytes: bad_jsonl.len() as u64,
+        inline_only: true,
+        ..FileRecSpec::default()
+    });
+    let req = make_req(ROUTE_BATCHES_CREATE, 0, "POST", "/v1/batches", "", &[], "");
+    let body = br#"{"input_file_id":"file-anth-bad","endpoint":"/v1/chat/completions","completion_window":"24h"}"#;
+    let (sess, _) = plane.request(&mut buf, &req, body).expect("create");
+    let mut sess = sess.expect("session");
+    let lp1 = encode_lookup_hits(&[(&file_key("file-anth-bad"), &fjson)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp1).expect("lp1");
+    let lp2 = encode_lookup_hits(&[(b"file_chunk:file-anth-bad:0000", bad_jsonl.as_slice())]);
+    let ans = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp2).expect("lp2");
+    let (st, rbody) = extract_response(ans.records());
+    assert_eq!(st, Some(400));
+    let err: ErrorResponse = json::parse(&rbody).expect("err");
+    assert_eq!(err.error.code.as_deref(), Some("invalid_jsonl"));
+    assert!(!ans.records().flatten().any(|r| r.tag == pt::WORK));
+    assert!(!ans.records().flatten().any(|r| r.tag == pt::FORWARD));
+    let _ = HostPlane::end(sess, &mut buf);
+}
+
+#[test]
+fn r4_red_f28_recovery_route_requires_rq_recovery_and_safe_batch_id() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let no_flag = make_req(
+        ROUTE_RECOVERY,
+        0,
+        "GET",
+        "/_internal/batches/recover",
+        "batch_id=batch_1",
+        &[],
+        "wk_1",
+    );
+    let (_, ans) = plane.request(&mut buf, &no_flag, b"").expect("no flag");
+    assert_eq!(ans.status, Status::REFUSED);
+    assert_eq!(ans.fail().map(|(c, _)| c), Some(refused::R_DENIED));
+
+    let bad_bid = make_req(
+        ROUTE_RECOVERY,
+        p::RQ_RECOVERY,
+        "GET",
+        "/_internal/batches/recover",
+        "batch_id=../etc",
+        &[],
+        "wk_1",
+    );
+    let (sess, ans) = plane.request(&mut buf, &bad_bid, b"").expect("bad bid");
+    assert!(ans.records().flatten().any(|r| r.tag == pt::FINISH));
+    assert!(!ans.records().flatten().any(|r| r.tag == pt::LOOKUP));
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+}
+
+#[test]
+fn r4_red_f29_filename_control_chars_rejected_and_audit_redacts_filename() {
+    let ctrl_mp = build_multipart("b-ctrl", "bad\x07name.jsonl", "batch", b"{}\n");
+    assert!(
+        parse_file_upload("multipart/form-data; boundary=b-ctrl", &ctrl_mp).is_err(),
+        "ASCII control bytes in filename must be rejected"
+    );
+
+    let mut buf = HostPlane::buffer();
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-f29"),
+    }];
+    let ureq = make_req(ROUTE_FILES_UPLOAD, 0, "POST", "/v1/files", "", &hdrs, "");
+    let mp = build_multipart("b-f29", "alice@example.com.txt", "user_data", b"clean");
+
+    let blocker = open_plane(br#"{"limits":{"pii_screening_mode":"block"}}"#);
+    let (sess, ans) = blocker.request(&mut buf, &ureq, &mp).expect("block");
+    assert_eq!(
+        extract_audit_resource(ans.records(), p::AUDIT_REJECTED, "batch.pii.blocked").as_deref(),
+        Some("files.upload")
+    );
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+
+    let auditor = open_plane(br#"{"limits":{"pii_screening_mode":"audit"}}"#);
+    let (sess, ans) = auditor.request(&mut buf, &ureq, &mp).expect("audit");
+    assert_eq!(
+        extract_audit_resource(ans.records(), p::AUDIT_APPLIED, "batch.pii.audited").as_deref(),
+        Some("files.upload")
+    );
+    if let Some(s) = sess {
+        let _ = HostPlane::end(s, &mut buf);
+    }
+}
+
+#[test]
+fn r4_red_f30_gemini_non_batch_upload_preserves_content_type() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let mp = concat!(
+        "--b-f30\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n",
+        "--b-f30\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n",
+        "--b-f30--\r\n"
+    );
+    let hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b-f30"),
+    }];
+    let req = make_req(ROUTE_FILES_UPLOAD, 0, "POST", "/v1/files", "", &hdrs, "");
+    let (sess, _) = plane.request(&mut buf, &req, mp.as_bytes()).expect("req");
+    let mut sess = sess.expect("session");
+    let gem_target = make_target("gemini", "gemini-2.5-pro", "gem-main", "{}");
+    let up_ans = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let sent_ct = up_ans.records().flatten().find_map(|rec| {
+        if rec.tag == rtag::PAIR {
+            rec.pair().ok().and_then(|(k, v)| {
+                k.eq_ignore_ascii_case("content-type")
+                    .then_some(v)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+            })
+        } else {
+            None
+        }
+    });
+    assert_eq!(sent_ct, Some("text/plain"));
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f31_create_batch_preserves_counts_when_total_zero() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let target = make_target("openai", "gpt-4o-mini", "openai-primary", "{}");
+    let frec = make_file_rec_json(FileRecSpec {
+        id: "file-f31",
+        upstream_id: "file-f31",
+        ..FileRecSpec::default()
+    });
+    let req = make_req(ROUTE_BATCHES_CREATE, 0, "POST", "/v1/batches", "", &[], "");
+    let body = br#"{"input_file_id":"file-f31","endpoint":"/v1/chat/completions","completion_window":"24h"}"#;
+    let (sess, _) = plane.request(&mut buf, &req, body).expect("create");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&file_key("file-f31"), &frec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let resp = br#"{"id":"batch_f31_up","object":"batch","endpoint":"/v1/chat/completions","model":"gpt-4o-mini","errors":null,"input_file_id":"file-f31","completion_window":"24h","status":"in_progress","output_file_id":null,"error_file_id":null,"created_at":1767000000,"in_progress_at":1767000001,"expires_at":1767086400,"finalizing_at":null,"completed_at":null,"failed_at":null,"expired_at":null,"cancelling_at":null,"cancelled_at":null,"request_counts":{"total":0,"completed":2,"failed":1},"metadata":null}"#;
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        resp,
+    )
+    .expect("resp");
+    let (_, bbody) = extract_response(ans.records());
+    let b: Batch = json::parse(&bbody).expect("Batch");
+    assert_eq!(b.request_counts.total, 3);
+    assert_eq!(b.request_counts.completed, 2);
+    assert_eq!(b.request_counts.failed, 1);
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f32_content_disposition_quote_aware_parsing() {
+    let mp = concat!(
+        "--b-q\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n",
+        "--b-q\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;name=purpose;b.jsonl\"\r\nContent-Type: application/jsonl\r\n\r\n{}\r\n",
+        "--b-q--\r\n"
+    );
+    let parsed = parse_file_upload("multipart/form-data; boundary=b-q", mp.as_bytes())
+        .expect("semicolon in quoted filename");
+    assert_eq!(parsed.filename, "a;name=purpose;b.jsonl");
+    assert_eq!(parsed.purpose, "batch");
+
+    let esc = concat!(
+        "--b-q\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n",
+        "--b-q\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\\\"b.jsonl\"\r\nContent-Type: application/jsonl\r\n\r\n{}\r\n",
+        "--b-q--\r\n"
+    );
+    let parsed_esc = parse_file_upload("multipart/form-data; boundary=b-q", esc.as_bytes())
+        .expect("escaped quote in filename");
+    assert_eq!(parsed_esc.filename, "a\"b.jsonl");
+}
+
+#[test]
+fn r4_red_f33_oversized_translated_anthropic_gemini_payload_returns_413() {
+    let plane = open_plane(br#"{"limits":{"max_file_bytes":1024}}"#);
+    let mut buf = HostPlane::buffer();
+    let mut jsonl = String::new();
+    for i in 0..10 {
+        jsonl.push_str(&format!(
+            r#"{{"custom_id":"r{i}","method":"POST","url":"/v1/completions","body":{{"model":"m","prompt":"hello"}}}}"#
+        ));
+        jsonl.push('\n');
+    }
+    assert!(jsonl.len() < 1024);
+
+    for (proto, up_name, model) in [
+        ("anthropic", "anth-main", "claude-sonnet-4-20250514"),
+        ("gemini", "gem-main", "gemini-2.5-pro"),
+    ] {
+        let fid = format!("file-413-{proto}");
+        let fjson = make_file_rec_json(FileRecSpec {
+            id: &fid,
+            upstream_id: if proto == "gemini" { "" } else { &fid },
+            upstream_name: up_name,
+            protocol: proto,
+            endpoint: "/v1/completions",
+            chunk_count: 1,
+            bytes: jsonl.len() as u64,
+            inline_only: proto == "anthropic",
+            ..FileRecSpec::default()
+        });
+        let req = make_req(ROUTE_BATCHES_CREATE, 0, "POST", "/v1/batches", "", &[], "");
+        let body = format!(
+            r#"{{"input_file_id":"{fid}","endpoint":"/v1/completions","completion_window":"24h"}}"#
+        );
+        let (sess, _) = plane
+            .request(&mut buf, &req, body.as_bytes())
+            .expect("create");
+        let mut sess = sess.expect("session");
+        let lp1 = encode_lookup_hits(&[(&file_key(&fid), &fjson)]);
+        let _ =
+            HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp1).expect("lp1");
+        let ckey = format!("file_chunk:{fid}:0000");
+        let lp2 = encode_lookup_hits(&[(ckey.as_bytes(), jsonl.as_bytes())]);
+        let _ =
+            HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp2).expect("lp2");
+        let target = make_target(proto, model, up_name, "{}");
+        let up_ans = HostPlane::upstream(&mut sess, &mut buf, &target).expect("413");
+        let (st, rbody) = extract_response(up_ans.records());
+        assert_eq!(
+            st,
+            Some(413),
+            "{proto} oversized translation must return 413"
+        );
+        let err: ErrorResponse = json::parse(&rbody).expect("err");
+        assert_eq!(err.error.code.as_deref(), Some("file_too_large"));
+        let _ = HostPlane::end(sess, &mut buf);
+    }
+}
+
+#[test]
+fn r4_red_f34_bedrock_file_content_501_audits_and_distinguishes_input() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let bed_target = make_target("bedrock", "claude", "bed-main", "{}");
+
+    for (purpose, want_code) in [
+        ("batch", "bedrock_s3_input_only"),
+        ("batch_output", "bedrock_s3_output_only"),
+    ] {
+        let fid = format!("file-bed-{purpose}");
+        let frec = make_file_rec_json(FileRecSpec {
+            id: &fid,
+            upstream_id: "arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/j1",
+            upstream_name: "bed-main",
+            protocol: "bedrock",
+            purpose,
+            ..FileRecSpec::default()
+        });
+        let path = format!("/v1/files/{fid}/content");
+        let req = make_req(ROUTE_FILES_CONTENT, 0, "GET", &path, "", &[], "");
+        let (sess, _) = plane.request(&mut buf, &req, b"").expect("req");
+        let mut sess = sess.expect("session");
+        let lp = encode_lookup_hits(&[(&file_key(&fid), &frec)]);
+        let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+        let up_ans = HostPlane::upstream(&mut sess, &mut buf, &bed_target).expect("501");
+        let (st, rbody) = extract_response(up_ans.records());
+        assert_eq!(st, Some(501));
+        assert!(has_audit(
+            up_ans.records(),
+            p::AUDIT_REJECTED,
+            "file.content.unsupported"
+        ));
+        let err: ErrorResponse = json::parse(&rbody).expect("err");
+        assert_eq!(err.error.code.as_deref(), Some(want_code));
+        assert!(!err.error.message.contains("s3_output_prefix"));
+        let _ = HostPlane::end(sess, &mut buf).expect("end");
+    }
+}
+
+#[test]
+fn r4_red_f35_list_files_and_batches_fail_closed_on_corrupt_record() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+
+    let freq = make_req(ROUTE_FILES_LIST, 0, "GET", "/v1/files", "", &[], "");
+    let (sess, _) = plane.request(&mut buf, &freq, b"").expect("list files");
+    let mut sess = sess.expect("session");
+    let lp_f = encode_lookup_hits(&[(&file_key("corrupt"), b"{not-json")]);
+    let ans_f =
+        HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_f).expect("lp_f");
+    assert_eq!(ans_f.status, Status::FAILED);
+    let _ = HostPlane::end(sess, &mut buf);
+
+    let breq = make_req(ROUTE_BATCHES_LIST, 0, "GET", "/v1/batches", "", &[], "");
+    let (sess, _) = plane.request(&mut buf, &breq, b"").expect("list batches");
+    let mut sess = sess.expect("session");
+    let lp_b = encode_lookup_hits(&[(&batch_key("corrupt"), b"{not-json")]);
+    let ans_b =
+        HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp_b).expect("lp_b");
+    assert_eq!(ans_b.status, Status::FAILED);
+    let _ = HostPlane::end(sess, &mut buf);
+}
+
+#[test]
+fn r4_red_f36_openai_delete_file_200_empty_body_rejected_204_allowed() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let target = make_target("openai", "gpt-4o-mini", "openai-primary", "{}");
+    let frec = make_file_rec_json(FileRecSpec {
+        id: "file-del36",
+        upstream_id: "file-del36",
+        ..FileRecSpec::default()
+    });
+    let req = make_req(
+        ROUTE_FILES_DELETE,
+        0,
+        "DELETE",
+        "/v1/files/file-del36",
+        "",
+        &[],
+        "",
+    );
+
+    // 200 with empty body -> 502, no pt::DELETE
+    let (sess, _) = plane.request(&mut buf, &req, b"").expect("del 200");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&file_key("file-del36"), &frec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let h200 = encode_up_head(200);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &h200).expect("h");
+    let ans200 =
+        HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_END, b"").expect("empty 200");
+    assert_eq!(extract_response(ans200.records()).0, Some(502));
+    assert!(!ans200.records().flatten().any(|r| r.tag == pt::DELETE));
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // 204 with empty body -> 200 deleted: true + pt::DELETE
+    let (sess, _) = plane.request(&mut buf, &req, b"").expect("del 204");
+    let mut sess = sess.expect("session");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let h204 = encode_up_head(204);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &h204).expect("h");
+    let ans204 =
+        HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_END, b"").expect("empty 204");
+    let (st, rbody) = extract_response(ans204.records());
+    assert_eq!(st, Some(200));
+    let del: DeleteFileResponse = json::parse(&rbody).expect("del");
+    assert!(del.deleted);
+    assert!(ans204.records().flatten().any(|r| r.tag == pt::DELETE));
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r4_red_f37_commit_file_update_overflow_fails_closed() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let anth_target = make_target("anthropic", "claude-sonnet-4-20250514", "anth-main", "{}");
+    let huge_name = "f".repeat(57 * 1024);
+    let frec = json::to_vec(&json::json!({
+        "id": "file-out-ovf",
+        "upstream_id": "msgbatch_ovf",
+        "upstream_name": "anth-main",
+        "protocol": "anthropic",
+        "filename": huge_name,
+        "purpose": "batch_output",
+        "bytes": 0u64,
+        "sha256_hex": "",
+        "created_at": 1767000000u64,
+        "item_count": 1u64,
+        "primary_model": "claude-sonnet-4-20250514",
+        "endpoint": "/v1/chat/completions",
+        "results_path": "/v1/messages/batches/msgbatch_ovf/results",
+        "is_error_projection": false
+    }))
+    .expect("frec");
+    let req = make_req(
+        ROUTE_FILES_CONTENT,
+        0,
+        "GET",
+        "/v1/files/file-out-ovf/content",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &req, b"").expect("req");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&file_key("file-out-ovf"), &frec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &anth_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let res_line = concat!(
+        r#"{"custom_id":"a1","result":{"type":"succeeded","message":{"id":"msg_o","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}}}"#,
+        "\n"
+    );
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        res_line.as_bytes(),
+    )
+    .expect("body");
+    assert_eq!(
+        ans.status,
+        Status::FAILED,
+        "oversized FileRecord update in commit_file_update_if_present must fail closed"
+    );
+    let _ = HostPlane::end(sess, &mut buf);
+}
+
+#[test]
+fn r4_red_f39_translate_anthropic_create_rejects_empty_items() {
+    let err = translate_create_batch(&CreateBatchInput {
+        protocol: "anthropic",
+        busbar_batch_id: "batch_empty",
+        model: "claude-sonnet-4-20250514",
+        endpoint: "/v1/chat/completions",
+        input_file_id: "file-1",
+        upstream_file_id: "file-1",
+        completion_window: "24h",
+        metadata: None,
+        output_expires_after: None,
+        items: &[],
+        opts: &ProviderOptions::default(),
+    });
+    assert!(matches!(err, Err(TranslateError::Invalid(_))));
+}
+
+#[test]
+fn r4_red_f40_public_analyze_batch_jsonl_retains_all_items_past_4mib() {
+    let big = "a".repeat(1_000_000);
+    let mut jsonl = String::new();
+    for i in 0..5 {
+        jsonl.push_str(&format!(
+            r#"{{"custom_id":"big-{i}","method":"POST","url":"/v1/chat/completions","body":{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"{big}"}}]}}}}"#
+        ));
+        jsonl.push('\n');
+    }
+    let analysis =
+        analyze_batch_jsonl(jsonl.as_bytes(), &Limits::default()).expect("analyze >4 MiB");
+    assert_eq!(analysis.items.len(), 5);
+}
+
+#[test]
+fn r4_red_f41_provider_options_serde_deserialize_validates() {
+    assert!(json::parse_str::<ProviderOptions>(r#"{"s3_input_prefix":"http://bad"}"#).is_err());
+    assert!(json::parse_str::<ProviderOptions>(r#"{"gemini_api_version":".."}"#).is_err());
+    assert!(json::parse_str::<ProviderOptions>(r#"{"batch_discount_percent":101}"#).is_err());
+    let ok: ProviderOptions =
+        json::parse_str(r#"{"gemini_api_version":"v1beta","s3_input_prefix":"s3://bkt/in"}"#)
+            .expect("valid ProviderOptions");
+    assert_eq!(ok.gemini_api_version(), "v1beta");
+}
+
+#[test]
+fn r4_red_f42_head_read_minimal_content_type_only() {
+    let plane = open_plane(b"{}");
+    let head_reads: Vec<String> = plane
+        .describe()
+        .flatten()
+        .filter(|rec| rec.tag == pt::D_HEAD_READ)
+        .filter_map(|rec| rec.text().ok().map(str::to_owned))
+        .collect();
+    assert_eq!(head_reads, vec!["content-type"]);
 }
