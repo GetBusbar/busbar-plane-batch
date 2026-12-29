@@ -103,3 +103,63 @@ path = "/v1/batches"
 headers = [["content-type", "application/json"]]
 body = '{"input_file_id":"file-1","endpoint":"/v1/unknown","completion_window":"24h"}'
 status = 400
+
+# Invalid Content-Type on POST /v1/files is refused locally with 400.
+[[plane.cases]]
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/files"
+headers = [["content-type", "application/json"]]
+body = '{}'
+status = 400
+
+# Invalid path traversal file_id on GET /v1/files/{file_id} is refused locally with 400.
+[[plane.cases]]
+route = 3
+auth = 1
+method = "GET"
+path = "/v1/files/.."
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in file_id on DELETE /v1/files/{file_id} is refused locally with 400.
+[[plane.cases]]
+route = 4
+auth = 1
+method = "DELETE"
+path = "/v1/files/bad%2fid"
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in file_id on GET /v1/files/{file_id}/content is refused locally with 400.
+[[plane.cases]]
+route = 5
+auth = 1
+method = "GET"
+path = "/v1/files/bad%2fid/content"
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in batch_id on GET /v1/batches/{batch_id} is refused locally with 400.
+[[plane.cases]]
+route = 8
+auth = 1
+method = "GET"
+path = "/v1/batches/bad%2fid"
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in batch_id on POST /v1/batches/{batch_id}/cancel is refused locally with 400.
+[[plane.cases]]
+route = 9
+auth = 1
+method = "POST"
+path = "/v1/batches/bad%2fid/cancel"
+headers = []
+body = ""
+status = 400

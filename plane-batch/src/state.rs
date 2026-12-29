@@ -5,8 +5,9 @@
 //!
 //! Every record stays well below core's `MAX_RECORD_VALUE` (64 KiB) ceiling. Large raw JSONL
 //! payloads for native OpenAI upstreams are forwarded directly without persisting their bytes in
-//! core records; for cross-provider inline-batch upstreams (Anthropic, Bedrock), JSONL payloads up
-//! to `max_inline_stage_chunks * INLINE_CHUNK_BYTES` are chunked across caller-scoped keys.
+//! core records; for Anthropic inline-batch staging, JSONL payloads up to
+//! `max_inline_stage_chunks * INLINE_CHUNK_BYTES` are chunked across caller-scoped keys (Bedrock
+//! stores metadata only for pre-staged S3 inputs).
 
 use std::collections::BTreeMap;
 
@@ -58,7 +59,7 @@ pub struct FileRecord {
     pub id: String,
     /// Upstream provider's native file or result identifier (same as `id` for OpenAI).
     pub upstream_id: String,
-    /// Owning Busbar upstream member name (used with `W_UPSTREAM` on subsequent GET/DELETE/content).
+    /// Owning Busbar upstream member name (used with `W_UPSTREAM` on subsequent DELETE, `/content`, and `POST /v1/batches`).
     pub upstream_name: String,
     /// Provider protocol word (`openai`, `anthropic`, `gemini`, `bedrock`).
     pub protocol: String,
@@ -208,7 +209,7 @@ pub struct BatchRecord {
     /// Caller-supplied key/value metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, String>>,
-    /// Optional provider results path (e.g. Anthropic `results_url` path).
+    /// Optional provider results path (e.g. Anthropic `results_url` path or Gemini `files/...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results_path: Option<String>,
 }

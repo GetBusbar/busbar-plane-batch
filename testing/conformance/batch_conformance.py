@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -360,7 +361,7 @@ def _sample_fixtures() -> dict[str, Any]:
 def _start_contract_server(
     defs: dict[str, Any],
     fixtures: dict[str, Any],
-) -> tuple[http.server.ThreadingHTTPServer, int]:
+) -> tuple[http.server.ThreadingHTTPServer, int, threading.Thread]:
     """Spin up a minimal 127.0.0.1 OpenAI Batch+Files wire contract stub for HTTP/SDK checks."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -486,7 +487,7 @@ def _start_contract_server(
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return server, port
+    return server, port, thread
 
 
 def run_http_contract_leg(
@@ -494,7 +495,7 @@ def run_http_contract_leg(
     fixtures: dict[str, Any],
 ) -> tuple[int, int, int, list[str], str]:
     """Run loopback HTTP CRUD + error-envelope checks plus optional openai Python SDK check."""
-    server, port = _start_contract_server(defs, fixtures)
+    server, port, thread = _start_contract_server(defs, fixtures)
     passed = 0
     total = 0
     skipped = 0
@@ -659,17 +660,38 @@ def run_http_contract_leg(
             print("SKIP: optional `openai` Python SDK package not installed; stdlib HTTP leg passed")
         else:
             total += 1
+            client = None
             try:
                 client = openai.OpenAI(
                     base_url=f"http://127.0.0.1:{port}/v1",
                     api_key="vk-test-contract",
                 )
+                upload_buf = io.BytesIO(
+                    b'{"custom_id":"req-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}}\n'
+                )
+                upload_buf.name = "prompts.jsonl"
+                created_file = client.files.create(file=upload_buf, purpose="batch")
+                if created_file.id != "file-batch-001":
+                    raise RuntimeError(f"unexpected files.create result: {created_file!r}")
                 listed = client.files.list()
                 if len(listed.data) != 1 or listed.data[0].id != "file-batch-001":
                     raise RuntimeError(f"unexpected files.list result: {listed.data!r}")
                 got_file = client.files.retrieve("file-batch-001")
                 if got_file.purpose != "batch":
                     raise RuntimeError(f"unexpected files.retrieve purpose: {got_file.purpose!r}")
+                content_resp = client.files.content("file-out-batch_001")
+                if b"batch_req_0" not in content_resp.read():
+                    raise RuntimeError("unexpected files.content payload")
+                created_batch = client.batches.create(
+                    input_file_id="file-batch-001",
+                    endpoint="/v1/chat/completions",
+                    completion_window="24h",
+                )
+                if created_batch.id != "batch_001":
+                    raise RuntimeError(f"unexpected batches.create result: {created_batch!r}")
+                listed_batches = client.batches.list()
+                if len(listed_batches.data) != 1 or listed_batches.data[0].id != "batch_001":
+                    raise RuntimeError(f"unexpected batches.list result: {listed_batches.data!r}")
                 got_batch = client.batches.retrieve("batch_001")
                 if got_batch.status != "completed":
                     raise RuntimeError(f"unexpected batches.retrieve status: {got_batch.status!r}")
@@ -685,11 +707,15 @@ def run_http_contract_leg(
             except Exception as exc:
                 sdk_note = "sdk=fail"
                 failures.append(f"openai_sdk: {exc}")
+            finally:
+                if client is not None:
+                    client.close()
     finally:
         if conn is not None:
             conn.close()
         server.shutdown()
         server.server_close()
+        thread.join(timeout=5)
     return passed, total, skipped, failures, sdk_note
 
 
@@ -837,6 +863,23 @@ def main() -> int:
         ("OpenAIFile", {**fixtures["OpenAIFile"], "purpose": "unknown_purpose"}),
         ("DeleteFileResponse", {**fixtures["DeleteFileResponse"], "deleted": "yes"}),
         ("ErrorResponse", {"error": {"message": "missing fields"}}),
+        ("CreateBatchRequest", {**fixtures["CreateBatchRequest"], "endpoint": "/v1/invalid"}),
+        (
+            "CreateBatchRequest",
+            {
+                **fixtures["CreateBatchRequest"],
+                "output_expires_after": {"anchor": "bad", "seconds": 0},
+            },
+        ),
+        (
+            "BatchRequestOutput",
+            {
+                **fixtures["BatchRequestOutput"],
+                "response": {"status_code": "200", "request_id": "r", "body": {}},
+            },
+        ),
+        ("ListFilesResponse", {**fixtures["ListFilesResponse"], "has_more": "false"}),
+        ("ListBatchesResponse", {**fixtures["ListBatchesResponse"], "data": "not_a_list"}),
     ]
     neg_rejected: list[str] = []
     neg_missed: list[str] = []

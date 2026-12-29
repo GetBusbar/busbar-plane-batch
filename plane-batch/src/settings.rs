@@ -5,9 +5,7 @@
 
 use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::json;
-use serde::Deserialize;
-
-use crate::translate::is_safe_path_id;
+use serde::{Deserialize, Deserializer};
 
 /// JSON Schema for the `batches:` instance settings block.
 pub const SCHEMA: &str = include_str!("../settings.schema.json");
@@ -19,9 +17,9 @@ pub const PROVIDER_SCHEMA: &str = r#"{
   "additionalProperties": false,
   "properties": {
     "anthropic_version": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
-    "gemini_api_version": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$" },
-    "s3_input_prefix": { "type": "string", "minLength": 5, "maxLength": 512, "pattern": "^s3://[^\\u0000-\\u0020\\u007f]+$" },
-    "s3_output_prefix": { "type": "string", "minLength": 5, "maxLength": 512, "pattern": "^s3://[^\\u0000-\\u0020\\u007f]+$" },
+    "gemini_api_version": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$" },
+    "s3_input_prefix": { "type": "string", "minLength": 6, "maxLength": 512, "pattern": "^s3://[^/\\u0000-\\u0020\\u007f][^\\u0000-\\u0020\\u007f]*$" },
+    "s3_output_prefix": { "type": "string", "minLength": 6, "maxLength": 512, "pattern": "^s3://[^/\\u0000-\\u0020\\u007f][^\\u0000-\\u0020\\u007f]*$" },
     "bedrock_role_arn": { "type": "string", "minLength": 10, "maxLength": 512, "pattern": "^arn:[^\\u0000-\\u0020\\u007f]+$" },
     "batch_discount_percent": { "type": "integer", "minimum": 0, "maximum": 100 }
   }
@@ -104,27 +102,58 @@ pub struct Settings {
 }
 
 /// Provider-entry keys parsed from `Target::provider()` JSON.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProviderOptions {
     /// Optional `anthropic-version` header override (default `"2023-06-01"`).
-    #[serde(default)]
     pub anthropic_version: Option<String>,
     /// Optional Gemini API version path prefix (default `"v1beta"`).
-    #[serde(default)]
     pub gemini_api_version: Option<String>,
     /// Optional S3 URI prefix for Bedrock batch input files (e.g. `s3://bucket/in/`).
-    #[serde(default)]
     pub s3_input_prefix: Option<String>,
     /// Optional S3 URI prefix for Bedrock batch output files (e.g. `s3://bucket/out/`).
-    #[serde(default)]
     pub s3_output_prefix: Option<String>,
     /// Optional IAM role ARN for AWS Bedrock `CreateModelInvocationJob`.
-    #[serde(default)]
     pub bedrock_role_arn: Option<String>,
     /// Validated operator metadata hint (0..=100; not applied to token unit counts).
-    #[serde(default)]
     pub batch_discount_percent: Option<u8>,
+}
+
+impl<'de> Deserialize<'de> for ProviderOptions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = json::Value::deserialize(deserializer)?;
+        Self::from_value(&val).map_err(serde::de::Error::custom)
+    }
+}
+
+fn is_valid_gemini_api_version(ver: &str) -> bool {
+    if !(1..=32).contains(&ver.len()) {
+        return false;
+    }
+    let bytes = ver.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut prev_sep = false;
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() {
+            prev_sep = false;
+        } else if matches!(b, b'.' | b'_' | b'-') && !prev_sep {
+            prev_sep = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_s3_prefix(prefix: &str) -> bool {
+    (6..=512).contains(&prefix.len())
+        && prefix
+            .strip_prefix("s3://")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+        && !prefix
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
 impl ProviderOptions {
@@ -137,69 +166,45 @@ impl ProviderOptions {
         let val: json::Value = json::parse_str(trimmed).map_err(|_| {
             Fail::refused_because(refused::R_CONFIG, "invalid batch provider options")
         })?;
+        Self::from_value(&val).map_err(|msg| Fail::refused_because(refused::R_CONFIG, msg))
+    }
+
+    fn from_value(val: &json::Value) -> Result<Self, String> {
         let json::Value::Object(map) = val else {
-            return Err(Fail::refused_because(
-                refused::R_CONFIG,
-                "batch provider options must be a JSON object",
-            ));
+            return Err(String::from("batch provider options must be a JSON object"));
         };
         let mut opts = Self::default();
         for (key, value) in map {
             if value.is_null() {
-                return Err(Fail::refused_because(
-                    refused::R_CONFIG,
+                return Err(String::from(
                     "batch provider options must not contain null values",
                 ));
             }
             match key.as_str() {
                 "anthropic_version" => {
                     let ver = value.as_str().ok_or_else(|| {
-                        Fail::refused_because(
-                            refused::R_CONFIG,
-                            "invalid provider option `anthropic_version`",
-                        )
+                        String::from("invalid provider option `anthropic_version`")
                     })?;
                     if !(1..=64).contains(&ver.len()) || ver.bytes().any(|b| b.is_ascii_control()) {
-                        return Err(Fail::refused_because(
-                            refused::R_CONFIG,
-                            "invalid provider option `anthropic_version`",
-                        ));
+                        return Err(String::from("invalid provider option `anthropic_version`"));
                     }
                     opts.anthropic_version = Some(ver.to_owned());
                 }
                 "gemini_api_version" => {
                     let ver = value.as_str().ok_or_else(|| {
-                        Fail::refused_because(
-                            refused::R_CONFIG,
-                            "invalid provider option `gemini_api_version`",
-                        )
+                        String::from("invalid provider option `gemini_api_version`")
                     })?;
-                    if !(1..=32).contains(&ver.len()) || !is_safe_path_id(ver) || ver.contains(':')
-                    {
-                        return Err(Fail::refused_because(
-                            refused::R_CONFIG,
-                            "invalid provider option `gemini_api_version`",
-                        ));
+                    if !is_valid_gemini_api_version(ver) {
+                        return Err(String::from("invalid provider option `gemini_api_version`"));
                     }
                     opts.gemini_api_version = Some(ver.to_owned());
                 }
                 "s3_input_prefix" | "s3_output_prefix" => {
-                    let prefix = value.as_str().ok_or_else(|| {
-                        Fail::refused_because(
-                            refused::R_CONFIG,
-                            format!("invalid provider option `{key}`"),
-                        )
-                    })?;
-                    if !(5..=512).contains(&prefix.len())
-                        || !prefix.starts_with("s3://")
-                        || prefix
-                            .bytes()
-                            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-                    {
-                        return Err(Fail::refused_because(
-                            refused::R_CONFIG,
-                            format!("invalid provider option `{key}`"),
-                        ));
+                    let prefix = value
+                        .as_str()
+                        .ok_or_else(|| format!("invalid provider option `{key}`"))?;
+                    if !is_valid_s3_prefix(prefix) {
+                        return Err(format!("invalid provider option `{key}`"));
                     }
                     if key == "s3_input_prefix" {
                         opts.s3_input_prefix = Some(prefix.to_owned());
@@ -209,10 +214,7 @@ impl ProviderOptions {
                 }
                 "bedrock_role_arn" => {
                     let arn = value.as_str().ok_or_else(|| {
-                        Fail::refused_because(
-                            refused::R_CONFIG,
-                            "invalid provider option `bedrock_role_arn`",
-                        )
+                        String::from("invalid provider option `bedrock_role_arn`")
                     })?;
                     if !(10..=512).contains(&arn.len())
                         || !arn.starts_with("arn:")
@@ -220,10 +222,7 @@ impl ProviderOptions {
                             .bytes()
                             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
                     {
-                        return Err(Fail::refused_because(
-                            refused::R_CONFIG,
-                            "invalid provider option `bedrock_role_arn`",
-                        ));
+                        return Err(String::from("invalid provider option `bedrock_role_arn`"));
                     }
                     opts.bedrock_role_arn = Some(arn.to_owned());
                 }
@@ -232,24 +231,19 @@ impl ProviderOptions {
                         .as_u64()
                         .and_then(|n| u8::try_from(n).ok())
                         .ok_or_else(|| {
-                            Fail::refused_because(
-                                refused::R_CONFIG,
+                            String::from(
                                 "provider option `batch_discount_percent` must be between 0 and 100",
                             )
                         })?;
                     if pct > 100 {
-                        return Err(Fail::refused_because(
-                            refused::R_CONFIG,
+                        return Err(String::from(
                             "provider option `batch_discount_percent` must be between 0 and 100",
                         ));
                     }
                     opts.batch_discount_percent = Some(pct);
                 }
                 _ => {
-                    return Err(Fail::refused_because(
-                        refused::R_CONFIG,
-                        "invalid batch provider options",
-                    ));
+                    return Err(String::from("invalid batch provider options"));
                 }
             }
         }

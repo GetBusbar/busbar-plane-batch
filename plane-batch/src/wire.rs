@@ -11,11 +11,11 @@ use std::fmt;
 
 use busbar_plugin_sdk::date::{days_from_civil, days_in_month, SECS_PER_DAY};
 use busbar_plugin_sdk::json::{self, Value};
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{Limits, PiiMode, MAX_RECORD_TTL_SECS};
-use crate::translate::is_safe_path_id;
+use crate::translate::is_safe_resource_ref;
 
 /// Maximum bytes for a `CONVERSATION` projection emitted under `RQ_PROJECT` (core caps at 4 MiB).
 pub const MAX_PROJECTION_BYTES: usize = 4 * 1024 * 1024 - 4096;
@@ -389,7 +389,7 @@ pub struct UploadedFile {
     pub expires_after_seconds: Option<u64>,
     /// Raw uploaded file payload bytes.
     pub content: Vec<u8>,
-    /// Original multipart boundary (preserved for re-encoding if needed).
+    /// Original multipart boundary (diagnostic/inspection only; re-encoding always mints a fresh collision-free boundary).
     pub boundary: String,
 }
 
@@ -443,6 +443,149 @@ fn is_valid_upload_purpose(purpose: &str) -> bool {
     )
 }
 
+fn parse_disposition_params(hval: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let bytes = hval.as_bytes();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b';' {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'=' | b';') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b';' {
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let key = hval[key_start..i].trim().to_owned();
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut out = String::new();
+            let mut esc = false;
+            while i < bytes.len() {
+                let ch_start = i;
+                let ch = hval[ch_start..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+                if esc {
+                    out.push(ch);
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            out
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            hval[val_start..i].trim().to_owned()
+        };
+        if i < bytes.len() && bytes[i] == b';' {
+            i += 1;
+        }
+        if !key.is_empty() {
+            params.push((key, val));
+        }
+    }
+    params
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_http_token_byte)
+}
+
+fn is_valid_upload_content_type(ct: &str) -> bool {
+    if ct.is_empty() || ct.len() > 128 || ct.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let mut parts = ct.split(';');
+    let Some(media) = parts.next().map(str::trim) else {
+        return false;
+    };
+    let Some((ty, sub)) = media.split_once('/') else {
+        return false;
+    };
+    if !is_http_token(ty) || !is_http_token(sub) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, _) => true,
+        (Some(param), None) => {
+            let Some((k, v)) = param.trim().split_once('=') else {
+                return false;
+            };
+            if !k.trim().eq_ignore_ascii_case("charset") {
+                return false;
+            }
+            let v = v.trim();
+            let unquoted = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(v);
+            is_http_token(unquoted)
+        }
+        (Some(_), Some(_)) => false,
+    }
+}
+
 /// Parse a `multipart/form-data` request body for `POST /v1/files`.
 pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile, String> {
     let boundary = extract_multipart_boundary(content_type)
@@ -488,14 +631,10 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                 continue;
             };
             if hname.trim().eq_ignore_ascii_case("content-disposition") {
-                for seg in hval.split(';').skip(1) {
-                    let Some((k, v)) = seg.trim().split_once('=') else {
-                        continue;
-                    };
-                    let val = v.trim().trim_matches('"').to_owned();
-                    if k.trim().eq_ignore_ascii_case("name") {
+                for (k, val) in parse_disposition_params(hval) {
+                    if k.eq_ignore_ascii_case("name") {
                         part_name = Some(val);
-                    } else if k.trim().eq_ignore_ascii_case("filename") {
+                    } else if k.eq_ignore_ascii_case("filename") {
                         part_filename = Some(val);
                     }
                 }
@@ -511,8 +650,10 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                 }
                 let fname = match part_filename {
                     Some(f) if !f.trim().is_empty() => {
-                        if f.len() > 255 {
-                            return Err(String::from("filename exceeds 255 bytes"));
+                        if f.len() > 255 || f.bytes().any(|b| b.is_ascii_control()) {
+                            return Err(String::from(
+                                "filename must be <= 255 bytes with no control characters",
+                            ));
                         }
                         f
                     }
@@ -520,7 +661,7 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                 };
                 filename = Some(fname);
                 if let Some(ct) = part_ct {
-                    if ct.is_empty() || ct.bytes().any(|b| b.is_ascii_control()) {
+                    if !is_valid_upload_content_type(&ct) {
                         return Err(String::from("invalid part Content-Type"));
                     }
                     file_ct = ct;
@@ -621,25 +762,50 @@ fn choose_fresh_boundary(upload: &UploadedFile, seed_hex: &str) -> String {
         base.push('0');
     }
 
-    let mut suffix = 0u64;
-    loop {
-        let cand = if suffix == 0 {
-            base.clone()
-        } else {
-            format!("{base}-{suffix}")
-        };
-        let delim = format!("--{cand}");
-        let collision = KmpPattern::new(delim.as_bytes()).is_some_and(|pat| {
-            pat.find(&upload.content).is_some()
-                || pat.find(upload.filename.as_bytes()).is_some()
-                || pat.find(upload.purpose.as_bytes()).is_some()
-                || pat.find(upload.content_type.as_bytes()).is_some()
-        });
-        if !collision {
-            return cand;
+    let base_delim = format!("--{base}");
+    let mut base_used = false;
+    let mut used_suffixes: BTreeSet<u64> = BTreeSet::new();
+    if let Some(pat) = KmpPattern::new(base_delim.as_bytes()) {
+        for haystack in [
+            upload.content.as_slice(),
+            upload.filename.as_bytes(),
+            upload.purpose.as_bytes(),
+            upload.content_type.as_bytes(),
+        ] {
+            pat.for_each_match(haystack, |pos| {
+                base_used = true;
+                let after = &haystack[pos + base_delim.len()..];
+                if let Some(digits) = after.strip_prefix(b"-") {
+                    if let Some(&first) = digits.first() {
+                        if first.is_ascii_digit() && first != b'0' {
+                            let mut acc = 0u64;
+                            for &b in digits {
+                                if !b.is_ascii_digit() {
+                                    break;
+                                }
+                                let d = u64::from(b - b'0');
+                                match acc.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                                    Some(next) => {
+                                        acc = next;
+                                        used_suffixes.insert(acc);
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                }
+            });
         }
+    }
+    if !base_used {
+        return base;
+    }
+    let mut suffix = 1u64;
+    while used_suffixes.contains(&suffix) {
         suffix = suffix.saturating_add(1);
     }
+    format!("{base}-{suffix}")
 }
 
 /// Build fresh, collision-free `multipart/form-data` `(content_type, prefix, suffix)` framing
@@ -901,6 +1067,174 @@ struct StrictBatchInputLine {
     body: NoDupValue,
 }
 
+fn f64_to_pos_u64(v: f64) -> Option<u64> {
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    if v >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(v.ceil() as u64)
+    }
+}
+
+pub(crate) fn value_to_pos_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .filter(|&n| n > 0)
+        .or_else(|| v.as_f64().and_then(f64_to_pos_u64))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopKey {
+    Model,
+    MaxCompletionTokens,
+    MaxOutputTokens,
+    MaxTokens,
+    N,
+    Other,
+}
+
+impl TopKey {
+    fn from_key(key: &str) -> Self {
+        match key {
+            "model" => Self::Model,
+            "max_completion_tokens" => Self::MaxCompletionTokens,
+            "max_output_tokens" => Self::MaxOutputTokens,
+            "max_tokens" => Self::MaxTokens,
+            "n" => Self::N,
+            _ => Self::Other,
+        }
+    }
+}
+
+enum CowKeyToken<'de> {
+    Literal(Cow<'de, str>),
+    NumberToken,
+}
+
+struct CowKeySeed;
+
+impl<'de> DeserializeSeed<'de> for CowKeySeed {
+    type Value = CowKeyToken<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<CowKeyToken<'de>, D::Error> {
+        d.deserialize_newtype_struct("busbar::batch::json::Key", CowKeyVisitor)
+    }
+}
+
+struct CowKeyVisitor;
+
+impl<'de> Visitor<'de> for CowKeyVisitor {
+    type Value = CowKeyToken<'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object key")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        d: D,
+    ) -> Result<CowKeyToken<'de>, D::Error> {
+        CowLiteralKeySeed.deserialize(d).map(CowKeyToken::Literal)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<CowKeyToken<'de>, E> {
+        if v == json::NUMBER_TOKEN {
+            Ok(CowKeyToken::NumberToken)
+        } else {
+            Ok(CowKeyToken::Literal(Cow::Borrowed(v)))
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<CowKeyToken<'de>, E> {
+        if v == json::NUMBER_TOKEN {
+            Ok(CowKeyToken::NumberToken)
+        } else {
+            Ok(CowKeyToken::Literal(Cow::Owned(v.to_owned())))
+        }
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<CowKeyToken<'de>, E> {
+        if v == json::NUMBER_TOKEN {
+            Ok(CowKeyToken::NumberToken)
+        } else {
+            Ok(CowKeyToken::Literal(Cow::Owned(v)))
+        }
+    }
+}
+
+struct CowLiteralKeySeed;
+
+impl<'de> DeserializeSeed<'de> for CowLiteralKeySeed {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Cow<'de, str>, D::Error> {
+        d.deserialize_str(CowLiteralKeyVisitor)
+    }
+}
+
+struct CowLiteralKeyVisitor;
+
+impl<'de> Visitor<'de> for CowLiteralKeyVisitor {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object key string")
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Cow<'de, str>, E> {
+        Ok(Cow::Borrowed(v))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Cow<'de, str>, E> {
+        Ok(Cow::Owned(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Cow<'de, str>, E> {
+        Ok(Cow::Owned(v))
+    }
+}
+
+enum SmallKeySet<'de> {
+    Inline {
+        items: [Cow<'de, str>; 8],
+        len: usize,
+    },
+    Spilled(BTreeSet<Cow<'de, str>>),
+}
+
+impl<'de> SmallKeySet<'de> {
+    fn new() -> Self {
+        Self::Inline {
+            items: std::array::from_fn(|_| Cow::Borrowed("")),
+            len: 0,
+        }
+    }
+
+    fn insert_unique(&mut self, key: Cow<'de, str>) -> bool {
+        match self {
+            Self::Inline { items, len } => {
+                if items[..*len].iter().any(|existing| existing == &key) {
+                    return false;
+                }
+                if *len < items.len() {
+                    items[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set = BTreeSet::new();
+                for slot in items.iter_mut() {
+                    set.insert(std::mem::replace(slot, Cow::Borrowed("")));
+                }
+                set.insert(key);
+                *self = Self::Spilled(set);
+                true
+            }
+            Self::Spilled(set) => set.insert(key),
+        }
+    }
+}
+
 #[derive(Default)]
 struct StreamingBodyStats {
     is_object: bool,
@@ -913,20 +1247,31 @@ struct StreamingBodyStats {
 }
 
 impl StreamingBodyStats {
-    fn record_u64(&mut self, top_key: Option<&str>, v: u64) {
+    fn record_u64(&mut self, top_key: TopKey, v: u64) {
         match top_key {
-            Some("max_completion_tokens") if v > 0 => self.max_completion_tokens = Some(v),
-            Some("max_output_tokens") if v > 0 => self.max_output_tokens = Some(v),
-            Some("max_tokens") if v > 0 => self.max_tokens = Some(v),
-            Some("n") => self.n = Some(v),
+            TopKey::MaxCompletionTokens if v > 0 => self.max_completion_tokens = Some(v),
+            TopKey::MaxOutputTokens if v > 0 => self.max_output_tokens = Some(v),
+            TopKey::MaxTokens if v > 0 => self.max_tokens = Some(v),
+            TopKey::N => self.n = Some(v),
             _ => {}
         }
     }
 
+    fn record_f64(&mut self, top_key: TopKey, v: f64) {
+        if let Some(u) = f64_to_pos_u64(v) {
+            self.record_u64(top_key, u);
+        }
+    }
+
     fn per_choice_out(&self) -> Option<u64> {
-        self.max_completion_tokens
-            .or(self.max_output_tokens)
-            .or(self.max_tokens)
+        [
+            self.max_completion_tokens,
+            self.max_output_tokens,
+            self.max_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
     }
 }
 
@@ -942,20 +1287,20 @@ impl<'de> DeserializeSeed<'de> for StreamBodyLineSeed<'_> {
         d.deserialize_any(StreamValVisitor {
             screen_pii: self.screen_pii,
             stats: self.stats,
-            depth: 0,
-            top_key: None,
+            depth: 1,
+            top_key: TopKey::Other,
         })
     }
 }
 
-struct StreamValSeed<'s, 'k> {
+struct StreamValSeed<'s> {
     screen_pii: bool,
     stats: &'s mut StreamingBodyStats,
     depth: usize,
-    top_key: Option<&'k str>,
+    top_key: TopKey,
 }
 
-impl<'de> DeserializeSeed<'de> for StreamValSeed<'_, '_> {
+impl<'de> DeserializeSeed<'de> for StreamValSeed<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
@@ -968,14 +1313,14 @@ impl<'de> DeserializeSeed<'de> for StreamValSeed<'_, '_> {
     }
 }
 
-struct StreamValVisitor<'s, 'k> {
+struct StreamValVisitor<'s> {
     screen_pii: bool,
     stats: &'s mut StreamingBodyStats,
     depth: usize,
-    top_key: Option<&'k str>,
+    top_key: TopKey,
 }
 
-impl<'de> Visitor<'de> for StreamValVisitor<'_, '_> {
+impl<'de> Visitor<'de> for StreamValVisitor<'_> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -991,18 +1336,21 @@ impl<'de> Visitor<'de> for StreamValVisitor<'_, '_> {
     }
 
     fn visit_u64<E>(self, v: u64) -> Result<(), E> {
-        if self.depth == 1 {
+        if self.depth == 2 {
             self.stats.record_u64(self.top_key, v);
         }
         Ok(())
     }
 
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+    fn visit_f64<E>(self, v: f64) -> Result<(), E> {
+        if self.depth == 2 {
+            self.stats.record_f64(self.top_key, v);
+        }
         Ok(())
     }
 
     fn visit_str<E>(self, v: &str) -> Result<(), E> {
-        if self.depth == 1 && self.top_key == Some("model") {
+        if self.depth == 2 && self.top_key == TopKey::Model {
             self.stats.model = Some(v.to_owned());
             return Ok(());
         }
@@ -1034,12 +1382,15 @@ impl<'de> Visitor<'de> for StreamValVisitor<'_, '_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if self.depth >= json::MAX_JSON_DEPTH {
+            return Err(de::Error::custom("JSON nesting exceeds maximum depth"));
+        }
         while seq
             .next_element_seed(StreamValSeed {
                 screen_pii: self.screen_pii,
                 stats: &mut *self.stats,
                 depth: self.depth + 1,
-                top_key: None,
+                top_key: TopKey::Other,
             })?
             .is_some()
         {}
@@ -1047,61 +1398,76 @@ impl<'de> Visitor<'de> for StreamValVisitor<'_, '_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let mut seen = BTreeSet::new();
-        match map.next_key_seed(KeySeed)? {
+        let mut seen = SmallKeySet::new();
+        match map.next_key_seed(CowKeySeed)? {
             None => {
-                if self.depth == 0 {
+                if self.depth >= json::MAX_JSON_DEPTH {
+                    return Err(de::Error::custom("JSON nesting exceeds maximum depth"));
+                }
+                if self.depth == 1 {
                     self.stats.is_object = true;
                 }
                 return Ok(());
             }
-            Some(KeyToken::NumberToken) => {
-                let lexeme: String = map.next_value()?;
-                if self.depth == 1 {
+            Some(CowKeyToken::NumberToken) => {
+                let lexeme: Cow<'de, str> = map.next_value_seed(CowLiteralKeySeed)?;
+                if self.depth == 2 {
                     if let Ok(v) = lexeme.parse::<u64>() {
+                        self.stats.record_u64(self.top_key, v);
+                    } else if let Some(v) = lexeme.parse::<f64>().ok().and_then(f64_to_pos_u64) {
                         self.stats.record_u64(self.top_key, v);
                     }
                 }
                 return Ok(());
             }
-            Some(KeyToken::Literal(key)) => {
-                if self.depth == 0 {
+            Some(CowKeyToken::Literal(key)) => {
+                if self.depth >= json::MAX_JSON_DEPTH {
+                    return Err(de::Error::custom("JSON nesting exceeds maximum depth"));
+                }
+                if self.depth == 1 {
                     self.stats.is_object = true;
                 }
-                if self.screen_pii && !(self.depth == 0 && key == "model") {
+                let tk = if self.depth == 1 {
+                    TopKey::from_key(&key)
+                } else {
+                    TopKey::Other
+                };
+                if self.screen_pii && !(self.depth == 1 && tk == TopKey::Model) {
                     self.stats.pii_findings = self
                         .stats
                         .pii_findings
                         .saturating_add(count_pii_findings(&key));
                 }
-                let tk = (self.depth == 0).then_some(key.as_str());
+                seen.insert_unique(key);
                 map.next_value_seed(StreamValSeed {
                     screen_pii: self.screen_pii,
                     stats: &mut *self.stats,
                     depth: self.depth + 1,
                     top_key: tk,
                 })?;
-                seen.insert(key);
             }
         }
-        while let Some(key) = map.next_key_seed(LiteralKeySeed)? {
-            if seen.contains(&key) {
+        while let Some(key) = map.next_key_seed(CowLiteralKeySeed)? {
+            let tk = if self.depth == 1 {
+                TopKey::from_key(&key)
+            } else {
+                TopKey::Other
+            };
+            let key_pii = if self.screen_pii && !(self.depth == 1 && tk == TopKey::Model) {
+                count_pii_findings(&key)
+            } else {
+                0
+            };
+            if !seen.insert_unique(key) {
                 return Err(de::Error::custom("duplicate JSON object key"));
             }
-            if self.screen_pii && !(self.depth == 0 && key == "model") {
-                self.stats.pii_findings = self
-                    .stats
-                    .pii_findings
-                    .saturating_add(count_pii_findings(&key));
-            }
-            let tk = (self.depth == 0).then_some(key.as_str());
+            self.stats.pii_findings = self.stats.pii_findings.saturating_add(key_pii);
             map.next_value_seed(StreamValSeed {
                 screen_pii: self.screen_pii,
                 stats: &mut *self.stats,
                 depth: self.depth + 1,
                 top_key: tk,
             })?;
-            seen.insert(key);
         }
         Ok(())
     }
@@ -1118,9 +1484,6 @@ fn parse_streaming_batch_line(
     trimmed: &str,
     screen_pii: bool,
 ) -> Result<StreamingBatchInputLine, String> {
-    if json::exceeds_max_depth(trimmed.as_bytes(), json::MAX_JSON_DEPTH) {
-        return Err(String::from("JSON nesting exceeds maximum depth"));
-    }
     struct LineSeed {
         screen_pii: bool,
     }
@@ -1145,8 +1508,8 @@ fn parse_streaming_batch_line(
             let mut method = None::<String>;
             let mut url = None::<String>;
             let mut body = None::<StreamingBodyStats>;
-            while let Some(key) = map.next_key_seed(LiteralKeySeed)? {
-                match key.as_str() {
+            while let Some(key) = map.next_key_seed(CowLiteralKeySeed)? {
+                match key.as_ref() {
                     "custom_id" => {
                         if custom_id.is_some() {
                             return Err(de::Error::duplicate_field("custom_id"));
@@ -1177,7 +1540,6 @@ fn parse_streaming_batch_line(
                         body = Some(stats);
                     }
                     other => {
-                        let _ = map.next_value::<IgnoredAny>()?;
                         return Err(de::Error::unknown_field(
                             other,
                             &["custom_id", "method", "url", "body"],
@@ -1203,21 +1565,16 @@ fn parse_streaming_batch_line(
     Ok(line)
 }
 
-/// Read the first positive output-token cap (`max_completion_tokens`, `max_output_tokens`, `max_tokens`).
+/// Read the maximum positive output-token cap across `max_completion_tokens`, `max_output_tokens`, and `max_tokens`.
 pub(crate) fn read_max_output_tokens(body: &Value) -> Option<u64> {
-    body.get("max_completion_tokens")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0)
-        .or_else(|| {
-            body.get("max_output_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0)
-        })
-        .or_else(|| {
-            body.get("max_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0)
-        })
+    [
+        body.get("max_completion_tokens").and_then(value_to_pos_u64),
+        body.get("max_output_tokens").and_then(value_to_pos_u64),
+        body.get("max_tokens").and_then(value_to_pos_u64),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
 }
 
 /// Validate, analyze, and optionally PII-screen a `purpose=batch` JSONL payload, retaining all
@@ -1233,7 +1590,7 @@ pub fn analyze_batch_jsonl_opts(
     limits: &Limits,
     retain_items: bool,
 ) -> Result<BatchJsonlAnalysis, String> {
-    analyze_batch_jsonl_typed(raw, limits, retain_items)
+    analyze_batch_jsonl_typed(raw, limits, retain_items, false)
         .map(|res| res.analysis)
         .map_err(JsonlError::into_message)
 }
@@ -1244,6 +1601,7 @@ pub(crate) fn analyze_batch_jsonl_typed(
     raw: &[u8],
     limits: &Limits,
     retain_items: bool,
+    cap_for_projection: bool,
 ) -> Result<TypedBatchJsonlAnalysis, JsonlError> {
     if raw.len() > limits.max_file_bytes {
         return Err(JsonlError::TooLarge(format!(
@@ -1256,7 +1614,6 @@ pub(crate) fn analyze_batch_jsonl_typed(
         JsonlError::Invalid(String::from("batch input file must be valid UTF-8 JSONL"))
     })?;
 
-    let use_dom = retain_items || limits.pii_screening_mode == PiiMode::Redact;
     let screen_pii = limits.pii_screening_mode != PiiMode::Off;
 
     let mut items = Vec::new();
@@ -1270,6 +1627,7 @@ pub(crate) fn analyze_batch_jsonl_typed(
     let mut redacted_buf = None::<Vec<u8>>;
     let mut retain_open = retain_items;
     let mut retain_proj_bytes = PROJECTION_DOC_OVERHEAD;
+    let mut retain_raw_bytes = 0usize;
     let mut retained_prefix_end = 0usize;
     let mut byte_offset = 0usize;
 
@@ -1297,8 +1655,15 @@ pub(crate) fn analyze_batch_jsonl_typed(
             )));
         }
 
+        if retain_open
+            && cap_for_projection
+            && retain_raw_bytes.saturating_add(raw_line.len()) > MAX_PROJECTION_BYTES
+        {
+            retain_open = false;
+        }
+
         let in_est = ((trimmed.len() as u64) / 4).max(1);
-        let (found, per_choice_out, n_choices) = if !use_dom {
+        let streamed_done = if !retain_open {
             let parsed = parse_streaming_batch_line(trimmed, screen_pii).map_err(|e| {
                 JsonlError::Invalid(format!("invalid JSONL item on line {line_no}: {e}"))
             })?;
@@ -1306,12 +1671,6 @@ pub(crate) fn analyze_batch_jsonl_typed(
             if parsed.custom_id.trim().is_empty() || parsed.custom_id.len() > 256 {
                 return Err(JsonlError::Invalid(format!(
                     "line {line_no}: custom_id must be 1..=256 non-empty characters"
-                )));
-            }
-            if !seen_ids.insert(parsed.custom_id.clone()) {
-                return Err(JsonlError::Invalid(format!(
-                    "line {line_no}: duplicate custom_id `{}`",
-                    parsed.custom_id
                 )));
             }
             if parsed.method != "POST" {
@@ -1346,8 +1705,7 @@ pub(crate) fn analyze_batch_jsonl_typed(
                     "line {line_no}: `body.model` must be a string"
                 )));
             };
-            let model_seg = model.strip_prefix("models/").unwrap_or(model);
-            if model.is_empty() || model.len() > 256 || !is_safe_path_id(model_seg) {
+            if model.is_empty() || model.len() > 256 || !is_safe_resource_ref(model) {
                 return Err(JsonlError::Invalid(format!(
                     "line {line_no}: invalid `body.model` identifier"
                 )));
@@ -1367,17 +1725,41 @@ pub(crate) fn analyze_batch_jsonl_typed(
                 0
             };
             let total_found = parsed.body.pii_findings.saturating_add(cid_pii);
-            if limits.pii_screening_mode == PiiMode::Block && total_found > 0 {
-                return Err(JsonlError::PiiBlocked(format!(
-                    "PII screening blocked batch item on line {line_no} ({total_found} finding(s))"
-                )));
+            if limits.pii_screening_mode == PiiMode::Redact && total_found > 0 {
+                None
+            } else {
+                if let Some(dup) = seen_ids.replace(parsed.custom_id) {
+                    return Err(JsonlError::Invalid(format!(
+                        "line {line_no}: duplicate custom_id `{dup}`"
+                    )));
+                }
+                if limits.pii_screening_mode == PiiMode::Block && total_found > 0 {
+                    return Err(JsonlError::PiiBlocked(format!(
+                        "PII screening blocked batch item on line {line_no} ({total_found} finding(s))"
+                    )));
+                }
+                if let Some(buf) = redacted_buf.as_mut() {
+                    if buf.len().saturating_add(raw_line.len()) > limits.max_file_bytes {
+                        return Err(JsonlError::TooLarge(format!(
+                            "redacted batch input file exceeds max_file_bytes (>{})",
+                            limits.max_file_bytes
+                        )));
+                    }
+                    buf.extend_from_slice(raw_line.as_bytes());
+                }
+                let out_cap = parsed
+                    .body
+                    .per_choice_out()
+                    .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+                let n = parsed.body.n.unwrap_or(1).clamp(1, 128);
+                Some((total_found, out_cap, n))
             }
-            let out_cap = parsed
-                .body
-                .per_choice_out()
-                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-            let n = parsed.body.n.unwrap_or(1).clamp(1, 128);
-            (total_found, out_cap, n)
+        } else {
+            None
+        };
+
+        let (found, per_choice_out, n_choices) = if let Some(done) = streamed_done {
+            done
         } else {
             let strict: StrictBatchInputLine = json::parse_str(trimmed).map_err(|e| {
                 JsonlError::Invalid(format!("invalid JSONL item on line {line_no}: {e}"))
@@ -1426,8 +1808,7 @@ pub(crate) fn analyze_batch_jsonl_typed(
                     "line {line_no}: `body.model` must be a string"
                 )));
             };
-            let model_seg = model.strip_prefix("models/").unwrap_or(model);
-            if model.is_empty() || model.len() > 256 || !is_safe_path_id(model_seg) {
+            if model.is_empty() || model.len() > 256 || !is_safe_resource_ref(model) {
                 return Err(JsonlError::Invalid(format!(
                     "line {line_no}: invalid `body.model` identifier"
                 )));
@@ -1515,30 +1896,37 @@ pub(crate) fn analyze_batch_jsonl_typed(
             let n = parsed
                 .body
                 .get("n")
-                .and_then(Value::as_u64)
+                .and_then(value_to_pos_u64)
                 .unwrap_or(1)
                 .clamp(1, 128);
 
             if retain_open {
-                let mut item_bytes = 0usize;
-                let (_, exhausted) = walk_item_projection_slots(&parsed, &mut |role, content| {
-                    let add = PROJECTION_SLOT_OVERHEAD
-                        .saturating_add(json_escaped_str_len(role))
-                        .saturating_add(json_escaped_str_len(&content));
-                    if retain_proj_bytes
-                        .saturating_add(item_bytes)
-                        .saturating_add(add)
-                        > MAX_PROJECTION_BYTES
-                    {
-                        return false;
+                if cap_for_projection {
+                    let mut item_bytes = 0usize;
+                    let (_, exhausted) =
+                        walk_item_projection_slots(&parsed, &mut |role, content| {
+                            let add = PROJECTION_SLOT_OVERHEAD
+                                .saturating_add(json_escaped_str_len(role))
+                                .saturating_add(json_escaped_str_len(&content));
+                            if retain_proj_bytes
+                                .saturating_add(item_bytes)
+                                .saturating_add(add)
+                                > MAX_PROJECTION_BYTES
+                            {
+                                return false;
+                            }
+                            item_bytes = item_bytes.saturating_add(add);
+                            true
+                        });
+                    if exhausted {
+                        retain_open = false;
+                    } else {
+                        retain_proj_bytes = retain_proj_bytes.saturating_add(item_bytes);
+                        retain_raw_bytes = retain_raw_bytes.saturating_add(raw_line.len());
+                        items.push(parsed);
+                        retained_prefix_end = redacted_buf.as_ref().map_or(byte_offset, Vec::len);
                     }
-                    item_bytes = item_bytes.saturating_add(add);
-                    true
-                });
-                if exhausted {
-                    retain_open = false;
                 } else {
-                    retain_proj_bytes = retain_proj_bytes.saturating_add(item_bytes);
                     items.push(parsed);
                     retained_prefix_end = redacted_buf.as_ref().map_or(byte_offset, Vec::len);
                 }
@@ -1601,9 +1989,44 @@ fn json_escaped_str_len(s: &str) -> usize {
     len
 }
 
-fn has_tool_call_fields(obj: &json::Map) -> bool {
-    obj.get("tool_calls").is_some_and(|v| !v.is_null())
-        || obj.get("function_call").is_some_and(|v| !v.is_null())
+fn is_allowlisted_body_key(key: &str) -> bool {
+    matches!(
+        key,
+        "instructions"
+            | "messages"
+            | "input"
+            | "prompt"
+            | "model"
+            | "temperature"
+            | "top_p"
+            | "max_tokens"
+            | "max_completion_tokens"
+            | "max_output_tokens"
+            | "n"
+            | "seed"
+            | "presence_penalty"
+            | "frequency_penalty"
+            | "logprobs"
+            | "top_logprobs"
+            | "echo"
+            | "best_of"
+            | "stream"
+            | "store"
+            | "parallel_tool_calls"
+            | "service_tier"
+            | "reasoning_effort"
+            | "encoding_format"
+            | "dimensions"
+            | "truncation"
+            | "modalities"
+            | "verbosity"
+            | "background"
+    )
+}
+
+fn has_unprojected_msg_fields(obj: &json::Map) -> bool {
+    obj.iter()
+        .any(|(k, v)| !v.is_null() && !matches!(k.as_str(), "role" | "content"))
 }
 
 fn walk_item_projection_slots<'a>(
@@ -1612,6 +2035,15 @@ fn walk_item_projection_slots<'a>(
 ) -> (bool, bool) {
     let mut complete = true;
     let mut exhausted = false;
+
+    if let Some(body_obj) = item.body.as_object() {
+        if body_obj
+            .iter()
+            .any(|(k, v)| !v.is_null() && !is_allowlisted_body_key(k))
+        {
+            complete = false;
+        }
+    }
 
     if let Some(inst) = item.body.get("instructions") {
         if let Some(s) = inst.as_str() {
@@ -1627,7 +2059,7 @@ fn walk_item_projection_slots<'a>(
         if let Some(arr) = msgs.as_array() {
             for m in arr {
                 if let Some(obj) = m.as_object() {
-                    if has_tool_call_fields(obj) {
+                    if has_unprojected_msg_fields(obj) {
                         complete = false;
                     }
                     let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -1664,7 +2096,7 @@ fn walk_item_projection_slots<'a>(
                         break;
                     }
                 } else if let Some(obj) = el.as_object() {
-                    if has_tool_call_fields(obj) {
+                    if has_unprojected_msg_fields(obj) {
                         complete = false;
                     }
                     if obj.contains_key("content") {
@@ -2015,7 +2447,9 @@ pub(crate) fn screen_metadata_pii(
                 let (new_k, kn) = redact_pii_text_if_needed(&k).unwrap_or((k, 0));
                 let (new_v, vn) = redact_pii_text_if_needed(&v).unwrap_or((v, 0));
                 total = total.saturating_add(kn).saturating_add(vn);
-                meta.insert(new_k, new_v);
+                if meta.insert(new_k, new_v).is_some() {
+                    return Err(String::from("PII redaction caused duplicate metadata keys"));
+                }
             }
             Ok(total)
         }
@@ -2405,13 +2839,9 @@ impl<'a> KmpPattern<'a> {
         Some(Self { needle, lps })
     }
 
-    fn find(&self, haystack: &[u8]) -> Option<usize> {
+    fn for_each_match(&self, haystack: &[u8], mut on_match: impl FnMut(usize)) {
         if self.needle.len() > haystack.len() {
-            return None;
-        }
-        if self.needle.len() == 1 {
-            let b = self.needle[0];
-            return haystack.iter().position(|&x| x == b);
+            return;
         }
         let mut hi = 0usize;
         let mut ni = 0usize;
@@ -2420,7 +2850,8 @@ impl<'a> KmpPattern<'a> {
                 hi += 1;
                 ni += 1;
                 if ni == self.needle.len() {
-                    return Some(hi - ni);
+                    on_match(hi - ni);
+                    ni = usize::from(self.lps[ni - 1]);
                 }
             } else if ni != 0 {
                 ni = usize::from(self.lps[ni - 1]);
@@ -2428,7 +2859,6 @@ impl<'a> KmpPattern<'a> {
                 hi += 1;
             }
         }
-        None
     }
 }
 
