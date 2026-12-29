@@ -1067,7 +1067,7 @@ struct StrictBatchInputLine {
     body: NoDupValue,
 }
 
-fn f64_to_pos_u64(v: f64) -> Option<u64> {
+pub(crate) fn f64_to_pos_u64(v: f64) -> Option<u64> {
     if !v.is_finite() || v <= 0.0 {
         return None;
     }
@@ -1091,6 +1091,7 @@ enum TopKey {
     MaxOutputTokens,
     MaxTokens,
     N,
+    BestOf,
     Other,
 }
 
@@ -1102,17 +1103,18 @@ impl TopKey {
             "max_output_tokens" => Self::MaxOutputTokens,
             "max_tokens" => Self::MaxTokens,
             "n" => Self::N,
+            "best_of" => Self::BestOf,
             _ => Self::Other,
         }
     }
 }
 
-enum CowKeyToken<'de> {
+pub(crate) enum CowKeyToken<'de> {
     Literal(Cow<'de, str>),
     NumberToken,
 }
 
-struct CowKeySeed;
+pub(crate) struct CowKeySeed;
 
 impl<'de> DeserializeSeed<'de> for CowKeySeed {
     type Value = CowKeyToken<'de>;
@@ -1163,7 +1165,7 @@ impl<'de> Visitor<'de> for CowKeyVisitor {
     }
 }
 
-struct CowLiteralKeySeed;
+pub(crate) struct CowLiteralKeySeed;
 
 impl<'de> DeserializeSeed<'de> for CowLiteralKeySeed {
     type Value = Cow<'de, str>;
@@ -1243,6 +1245,7 @@ struct StreamingBodyStats {
     max_output_tokens: Option<u64>,
     max_tokens: Option<u64>,
     n: Option<u64>,
+    best_of: Option<u64>,
     pii_findings: u32,
 }
 
@@ -1253,6 +1256,7 @@ impl StreamingBodyStats {
             TopKey::MaxOutputTokens if v > 0 => self.max_output_tokens = Some(v),
             TopKey::MaxTokens if v > 0 => self.max_tokens = Some(v),
             TopKey::N => self.n = Some(v),
+            TopKey::BestOf => self.best_of = Some(v),
             _ => {}
         }
     }
@@ -1751,7 +1755,12 @@ pub(crate) fn analyze_batch_jsonl_typed(
                     .body
                     .per_choice_out()
                     .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-                let n = parsed.body.n.unwrap_or(1).clamp(1, 128);
+                let n = parsed
+                    .body
+                    .n
+                    .unwrap_or(1)
+                    .max(parsed.body.best_of.unwrap_or(1))
+                    .clamp(1, 128);
                 Some((total_found, out_cap, n))
             }
         } else {
@@ -1898,6 +1907,13 @@ pub(crate) fn analyze_batch_jsonl_typed(
                 .get("n")
                 .and_then(value_to_pos_u64)
                 .unwrap_or(1)
+                .max(
+                    parsed
+                        .body
+                        .get("best_of")
+                        .and_then(value_to_pos_u64)
+                        .unwrap_or(1),
+                )
                 .clamp(1, 128);
 
             if retain_open {
@@ -1977,7 +1993,7 @@ pub(crate) fn analyze_batch_jsonl_typed(
     })
 }
 
-fn json_escaped_str_len(s: &str) -> usize {
+pub(crate) fn json_escaped_str_len(s: &str) -> usize {
     let mut len = 0usize;
     for b in s.bytes() {
         len += match b {
@@ -1989,39 +2005,62 @@ fn json_escaped_str_len(s: &str) -> usize {
     len
 }
 
-fn is_allowlisted_body_key(key: &str) -> bool {
-    matches!(
-        key,
-        "instructions"
-            | "messages"
-            | "input"
-            | "prompt"
-            | "model"
-            | "temperature"
-            | "top_p"
-            | "max_tokens"
-            | "max_completion_tokens"
-            | "max_output_tokens"
-            | "n"
-            | "seed"
-            | "presence_penalty"
-            | "frequency_penalty"
-            | "logprobs"
-            | "top_logprobs"
-            | "echo"
-            | "best_of"
-            | "stream"
-            | "store"
-            | "parallel_tool_calls"
-            | "service_tier"
-            | "reasoning_effort"
-            | "encoding_format"
-            | "dimensions"
-            | "truncation"
-            | "modalities"
-            | "verbosity"
-            | "background"
-    )
+fn is_finite_json_number(v: &Value) -> bool {
+    v.as_number().is_some_and(|n| n.as_str().len() <= 64)
+        && (v.as_i64().is_some() || v.as_u64().is_some() || v.as_f64().is_some_and(f64::is_finite))
+}
+
+fn is_allowlisted_body_entry(key: &str, v: &Value) -> bool {
+    match key {
+        "instructions" | "messages" | "input" | "prompt" => true,
+        "model" => v
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 256 && is_safe_resource_ref(s)),
+        "temperature"
+        | "top_p"
+        | "max_tokens"
+        | "max_completion_tokens"
+        | "max_output_tokens"
+        | "n"
+        | "seed"
+        | "presence_penalty"
+        | "frequency_penalty"
+        | "top_logprobs"
+        | "best_of"
+        | "dimensions" => is_finite_json_number(v),
+        "logprobs" => v.is_boolean() || is_finite_json_number(v),
+        "echo" | "stream" | "store" | "parallel_tool_calls" | "background" => v.is_boolean(),
+        "service_tier" => v
+            .as_str()
+            .is_some_and(|s| matches!(s, "auto" | "default" | "flex" | "priority" | "scale")),
+        "reasoning_effort" => v
+            .as_str()
+            .is_some_and(|s| matches!(s, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")),
+        "encoding_format" => v.as_str().is_some_and(|s| matches!(s, "float" | "base64")),
+        "truncation" => v.as_str().is_some_and(|s| matches!(s, "auto" | "disabled")),
+        "verbosity" => v
+            .as_str()
+            .is_some_and(|s| matches!(s, "low" | "medium" | "high")),
+        "modalities" => v.as_array().is_some_and(|arr| {
+            arr.len() <= 4
+                && arr.iter().all(|el| {
+                    el.as_str()
+                        .is_some_and(|s| matches!(s, "text" | "audio" | "image"))
+                })
+        }),
+        _ => false,
+    }
+}
+
+fn extract_role_checked(obj: &json::Map) -> (&str, bool) {
+    match obj.get("role") {
+        None => ("user", true),
+        Some(v) if v.is_null() => ("user", true),
+        Some(v) => match v.as_str() {
+            Some(s) => (s, true),
+            None => ("user", false),
+        },
+    }
 }
 
 fn has_unprojected_msg_fields(obj: &json::Map) -> bool {
@@ -2039,7 +2078,7 @@ fn walk_item_projection_slots<'a>(
     if let Some(body_obj) = item.body.as_object() {
         if body_obj
             .iter()
-            .any(|(k, v)| !v.is_null() && !is_allowlisted_body_key(k))
+            .any(|(k, v)| !v.is_null() && !is_allowlisted_body_entry(k, v))
         {
             complete = false;
         }
@@ -2062,7 +2101,10 @@ fn walk_item_projection_slots<'a>(
                     if has_unprojected_msg_fields(obj) {
                         complete = false;
                     }
-                    let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                    let (role, role_ok) = extract_role_checked(obj);
+                    if !role_ok {
+                        complete = false;
+                    }
                     let (content, ok) = extract_message_text_checked(obj.get("content"));
                     if !ok {
                         complete = false;
@@ -2100,7 +2142,10 @@ fn walk_item_projection_slots<'a>(
                         complete = false;
                     }
                     if obj.contains_key("content") {
-                        let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let (role, role_ok) = extract_role_checked(obj);
+                        if !role_ok {
+                            complete = false;
+                        }
                         let (content, ok) = extract_message_text_checked(obj.get("content"));
                         if !ok {
                             complete = false;
@@ -2382,10 +2427,18 @@ fn extract_message_text_checked(val: Option<&Value>) -> (Cow<'_, str>, bool) {
                 }
                 out.push_str(s);
             } else if let Some(obj) = part.as_object() {
-                let ptype = obj.get("type").and_then(Value::as_str);
-                let is_text_type =
-                    matches!(ptype, None | Some("text" | "input_text" | "output_text"));
+                let is_text_type = match obj.get("type") {
+                    None => true,
+                    Some(tv) if tv.is_null() => true,
+                    Some(tv) => matches!(tv.as_str(), Some("text" | "input_text" | "output_text")),
+                };
                 if is_text_type {
+                    if obj
+                        .iter()
+                        .any(|(k, pv)| !pv.is_null() && !matches!(k.as_str(), "type" | "text"))
+                    {
+                        all_text = false;
+                    }
                     if let Some(t) = obj.get("text").and_then(Value::as_str) {
                         if !out.is_empty() {
                             out.push('\n');
@@ -2543,12 +2596,14 @@ fn redact_value_pii(val: &mut Value) -> u32 {
 pub(crate) fn count_pii_findings(text: &str) -> u32 {
     let bytes = text.as_bytes();
     let mut i = 0usize;
+    let mut boundary = 0usize;
     let mut findings = 0u32;
 
     while i < bytes.len() {
-        if let Some((_, end)) = next_pii_match(bytes, i) {
+        if let Some((_, end)) = next_pii_match(bytes, i, boundary) {
             findings = findings.saturating_add(1);
             i = end;
+            boundary = end;
             continue;
         }
         if bytes[i] < 0x80 {
@@ -2572,7 +2627,7 @@ pub(crate) fn redact_pii_text_if_needed(text: &str) -> Option<(String, u32)> {
     let mut out = None::<String>;
 
     while i < bytes.len() {
-        if let Some((tag, end)) = next_pii_match(bytes, i) {
+        if let Some((tag, end)) = next_pii_match(bytes, i, last_copy) {
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
             buf.push_str(&text[last_copy..i]);
             buf.push_str(tag);
@@ -2595,18 +2650,18 @@ pub(crate) fn redact_pii_text_if_needed(text: &str) -> Option<(String, u32)> {
     })
 }
 
-fn next_pii_match(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
+fn next_pii_match(bytes: &[u8], i: usize, boundary: usize) -> Option<(&'static str, usize)> {
     // US SSN: NNN-NN-NNNN bounded by non-digits.
     if i + 11 <= bytes.len()
         && is_ssn_at(bytes, i)
-        && (i == 0 || !bytes[i - 1].is_ascii_digit())
+        && (i == boundary || !bytes[i - 1].is_ascii_digit())
         && (i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit())
     {
         return Some(("[REDACTED:SSN]", i + 11));
     }
 
     // OpenAI-style secret key (`sk-...` of length >= 20).
-    if bytes[i..].starts_with(b"sk-") && (i == 0 || !is_token_char(bytes[i - 1])) {
+    if bytes[i..].starts_with(b"sk-") && (i == boundary || !is_token_char(bytes[i - 1])) {
         let mut end = i + 3;
         while end < bytes.len() && is_token_char(bytes[end]) {
             end += 1;
@@ -2619,7 +2674,7 @@ fn next_pii_match(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
     // AWS access key (`AKIA` + 16 uppercase alphanumeric chars).
     if i + 20 <= bytes.len()
         && bytes[i..i + 4] == *b"AKIA"
-        && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        && (i == boundary || !bytes[i - 1].is_ascii_alphanumeric())
         && bytes[i + 4..i + 20]
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
@@ -2629,14 +2684,14 @@ fn next_pii_match(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
     }
 
     // Luhn-validated 16-digit PAN (contiguous or 4x4 with '-' or ' ').
-    if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
+    if bytes[i].is_ascii_digit() && (i == boundary || !bytes[i - 1].is_ascii_digit()) {
         if let Some(end) = match_luhn_pan_at(bytes, i) {
             return Some(("[REDACTED:PAN]", end));
         }
     }
 
     // Email address (`local@domain.tld`).
-    if is_email_local(bytes[i]) && (i == 0 || !is_email_local(bytes[i - 1])) {
+    if is_email_local(bytes[i]) && (i == boundary || !is_email_local(bytes[i - 1])) {
         if let Some(end) = match_email_at(bytes, i) {
             return Some(("[REDACTED:EMAIL]", end));
         }

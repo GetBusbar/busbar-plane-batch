@@ -8,9 +8,11 @@
 //! - `bedrock` (AWS Bedrock Batch Inference `/model-invocation-job`)
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
 
-use busbar_plugin_sdk::json::{self, Value};
-use serde::de::IgnoredAny;
+use busbar_plugin_sdk::json::{self, RawValue, Value};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{
@@ -18,9 +20,10 @@ use crate::settings::{
     OPENAI_MAX_FILE_BYTES,
 };
 use crate::wire::{
-    extract_message_text, parse_rfc3339_to_unix, read_max_output_tokens, value_to_pos_u64, Batch,
-    BatchError, BatchErrors, BatchFileExpirationAfter, BatchInputLine, BatchOutputError,
-    BatchRequestCounts, BatchStatus, BatchUsage, InputTokensDetails, OutputTokensDetails,
+    extract_message_text, f64_to_pos_u64, json_escaped_str_len, parse_rfc3339_to_unix,
+    read_max_output_tokens, Batch, BatchError, BatchErrors, BatchFileExpirationAfter,
+    BatchInputLine, BatchOutputError, BatchRequestCounts, BatchStatus, BatchUsage, CowKeySeed,
+    CowKeyToken, CowLiteralKeySeed, InputTokensDetails, OutputTokensDetails,
     DEFAULT_MAX_OUTPUT_TOKENS,
 };
 
@@ -69,6 +72,7 @@ pub(crate) struct ResultsLimits {
 pub(crate) enum ResultsError {
     Malformed(String),
     OutputLimitExceeded,
+    LineLimitExceeded,
 }
 
 impl ResultsError {
@@ -78,7 +82,129 @@ impl ResultsError {
             Self::OutputLimitExceeded => {
                 String::from("translated batch results exceed configured output size limit")
             }
+            Self::LineLimitExceeded => String::from(
+                "upstream batch results exceed configured max_requests_per_batch limit",
+            ),
         }
+    }
+}
+
+const GEM_TURN_MIN_BYTES: usize = 37;
+const TOOL_CALL_MIN_BYTES: usize = 65;
+
+struct ByteBudget {
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl ByteBudget {
+    const fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            exceeded: false,
+        }
+    }
+
+    fn spend(&mut self, cost: usize) -> bool {
+        if self.exceeded {
+            return false;
+        }
+        if let Some(left) = self.remaining.checked_sub(cost) {
+            self.remaining = left;
+            true
+        } else {
+            self.exceeded = true;
+            false
+        }
+    }
+}
+
+fn push_text_budgeted(out: &mut String, text: &str, budget: &mut ByteBudget) -> bool {
+    let sep = usize::from(!out.is_empty());
+    if text.len().saturating_add(sep) > budget.remaining {
+        budget.exceeded = true;
+        return false;
+    }
+    let cost = sep.saturating_add(json_escaped_str_len(text));
+    if !budget.spend(cost) {
+        return false;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
+    true
+}
+
+fn spend_tool_call_budget(id: &str, name: &str, args: &str, budget: &mut ByteBudget) -> bool {
+    let min_len = TOOL_CALL_MIN_BYTES
+        .saturating_add(id.len())
+        .saturating_add(name.len())
+        .saturating_add(args.len());
+    if min_len > budget.remaining {
+        budget.exceeded = true;
+        return false;
+    }
+    let cost = TOOL_CALL_MIN_BYTES
+        .saturating_add(json_escaped_str_len(id))
+        .saturating_add(json_escaped_str_len(name))
+        .saturating_add(json_escaped_str_len(args));
+    budget.spend(cost)
+}
+
+struct BoundedVecWriter<'a> {
+    out: &'a mut Vec<u8>,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedVecWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.exceeded || self.out.len().saturating_add(buf.len()) > self.max_bytes {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "output byte limit exceeded",
+            ));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct OptSeed<S>(S);
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for OptSeed<S> {
+    type Value = Option<S::Value>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_option(OptVisitor(self.0))
+    }
+}
+
+struct OptVisitor<S>(S);
+
+impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for OptVisitor<S> {
+    type Value = Option<S::Value>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional value")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        self.0.deserialize(d).map(Some)
     }
 }
 
@@ -717,16 +843,6 @@ fn push_error_output_line(
     Ok(())
 }
 
-fn encode_json_args_string(val: Option<&Value>) -> String {
-    let Some(v) = val else {
-        return String::from("{}");
-    };
-    json::to_vec(v)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_else(|| String::from("{}"))
-}
-
 /// Translate Anthropic Message Batches `results_url` JSONL into OpenAI `BatchRequestOutput` JSONL.
 /// Returns `(output_jsonl_bytes, error_jsonl_bytes, aggregated_usage)`.
 pub fn translate_anthropic_results_jsonl(
@@ -894,50 +1010,440 @@ fn accumulate_anthropic_usage(
     (total_in_tok, usage.output_tokens)
 }
 
-#[derive(Deserialize)]
-struct AnthResultLine {
-    #[serde(default)]
-    custom_id: Option<String>,
-    #[serde(default)]
-    result: Option<AnthResult>,
+#[derive(Default)]
+struct AnthFoldedContent {
+    content_text: String,
+    tool_calls: Vec<OpenAIToolCall>,
 }
 
-#[derive(Deserialize)]
-struct AnthResult {
-    #[serde(default, rename = "type")]
-    rtype: Option<String>,
-    #[serde(default)]
-    message: Option<AnthMessage>,
-    #[serde(default)]
-    error: Option<AnthErrorWrap>,
-}
-
-#[derive(Deserialize)]
-struct AnthMessage {
-    #[serde(default)]
+struct AnthParsedMessage {
     id: Option<String>,
-    #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
-    content: Vec<AnthContentBlock>,
-    #[serde(default)]
+    content: AnthFoldedContent,
     stop_reason: Option<String>,
-    #[serde(default)]
     usage: Option<AnthUsage>,
 }
 
-#[derive(Deserialize)]
-struct AnthContentBlock {
-    #[serde(default, rename = "type")]
-    btype: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    input: Option<Value>,
+struct AnthParsedResult {
+    rtype: Option<String>,
+    message: Option<AnthParsedMessage>,
+    error: Option<AnthErrorWrap>,
+}
+
+struct AnthParsedLine {
+    custom_id: Option<String>,
+    result: Option<AnthParsedResult>,
+}
+
+struct AnthBlockSeed<'b> {
+    line_idx: usize,
+    block_idx: usize,
+    folded: &'b mut AnthFoldedContent,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for AnthBlockSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(AnthBlockVisitor {
+            line_idx: self.line_idx,
+            block_idx: self.block_idx,
+            folded: self.folded,
+            budget: self.budget,
+        })
+    }
+}
+
+struct AnthBlockVisitor<'b> {
+    line_idx: usize,
+    block_idx: usize,
+    folded: &'b mut AnthFoldedContent,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for AnthBlockVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an Anthropic content block object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut btype = None::<String>;
+        let mut text = None::<String>;
+        let mut id = None::<String>;
+        let mut name = None::<String>;
+        let mut input = None::<&'de RawValue>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Anthropic content block object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "type" => btype = map.next_value()?,
+                "text" => text = map.next_value()?,
+                "id" => id = map.next_value()?,
+                "name" => name = map.next_value()?,
+                "input" => input = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        if btype.as_deref() == Some("tool_use") {
+            let call_id = id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("call_{}_{}", self.line_idx, self.block_idx));
+            let fn_name = name.unwrap_or_default();
+            let args = input.map_or("{}", RawValue::get);
+            if !spend_tool_call_budget(&call_id, &fn_name, args, self.budget) {
+                return Err(de::Error::custom("output limit exceeded"));
+            }
+            self.folded.tool_calls.push(OpenAIToolCall {
+                id: call_id,
+                kind: "function",
+                function: OpenAIToolCallFn {
+                    name: fn_name,
+                    arguments: args.to_owned(),
+                },
+            });
+        } else if matches!(btype.as_deref(), None | Some("text")) {
+            if let Some(t) = text {
+                if !push_text_budgeted(&mut self.folded.content_text, &t, self.budget) {
+                    return Err(de::Error::custom("output limit exceeded"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct AnthContentSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for AnthContentSeed<'_> {
+    type Value = AnthFoldedContent;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(AnthContentVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct AnthContentVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for AnthContentVisitor<'_> {
+    type Value = AnthFoldedContent;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of Anthropic content blocks")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut folded = AnthFoldedContent::default();
+        let mut block_idx = 0usize;
+        while seq
+            .next_element_seed(AnthBlockSeed {
+                line_idx: self.line_idx,
+                block_idx,
+                folded: &mut folded,
+                budget: &mut *self.budget,
+            })?
+            .is_some()
+        {
+            block_idx = block_idx.saturating_add(1);
+        }
+        Ok(folded)
+    }
+}
+
+struct AnthMessageSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for AnthMessageSeed<'_> {
+    type Value = AnthParsedMessage;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(AnthMessageVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct AnthMessageVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for AnthMessageVisitor<'_> {
+    type Value = AnthParsedMessage;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an Anthropic message object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut id = None::<String>;
+        let mut model = None::<String>;
+        let mut content = AnthFoldedContent::default();
+        let mut stop_reason = None::<String>;
+        let mut usage = None::<AnthUsage>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Anthropic message object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "id" => id = map.next_value()?,
+                "model" => model = map.next_value()?,
+                "content" => {
+                    content = map.next_value_seed(AnthContentSeed {
+                        line_idx: self.line_idx,
+                        budget: &mut *self.budget,
+                    })?;
+                }
+                "stop_reason" => stop_reason = map.next_value()?,
+                "usage" => usage = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(AnthParsedMessage {
+            id,
+            model,
+            content,
+            stop_reason,
+            usage,
+        })
+    }
+}
+
+struct AnthResultSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for AnthResultSeed<'_> {
+    type Value = AnthParsedResult;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(AnthResultVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct AnthResultVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for AnthResultVisitor<'_> {
+    type Value = AnthParsedResult;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an Anthropic result object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut rtype = None::<String>;
+        let mut message = None::<AnthParsedMessage>;
+        let mut error = None::<AnthErrorWrap>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Anthropic result object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "type" => rtype = map.next_value()?,
+                "message" => {
+                    if matches!(rtype.as_deref(), Some("errored" | "canceled" | "expired")) {
+                        map.next_value::<IgnoredAny>()?;
+                    } else {
+                        message = map.next_value_seed(OptSeed(AnthMessageSeed {
+                            line_idx: self.line_idx,
+                            budget: &mut *self.budget,
+                        }))?;
+                    }
+                }
+                "error" => error = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(AnthParsedResult {
+            rtype,
+            message,
+            error,
+        })
+    }
+}
+
+struct AnthResultLineSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for AnthResultLineSeed<'_> {
+    type Value = AnthParsedLine;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(AnthResultLineVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct AnthResultLineVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for AnthResultLineVisitor<'_> {
+    type Value = AnthParsedLine;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an Anthropic batch result JSONL object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut custom_id = None::<String>;
+        let mut result = None::<AnthParsedResult>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Anthropic result object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "custom_id" => custom_id = map.next_value()?,
+                "result" => {
+                    result = map.next_value_seed(OptSeed(AnthResultSeed {
+                        line_idx: self.line_idx,
+                        budget: &mut *self.budget,
+                    }))?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(AnthParsedLine { custom_id, result })
+    }
+}
+
+fn parse_anthropic_result_line(
+    trimmed: &str,
+    idx: usize,
+    remaining_bytes: usize,
+) -> Result<AnthParsedLine, ResultsError> {
+    if json::exceeds_max_depth(trimmed.as_bytes(), json::MAX_JSON_DEPTH) {
+        return Err(ResultsError::Malformed(format!(
+            "Anthropic result line {} exceeds maximum JSON depth",
+            idx + 1
+        )));
+    }
+    let mut budget = ByteBudget::new(remaining_bytes);
+    let mut de = json::Deserializer::from_str(trimmed);
+    de.disable_recursion_limit();
+    let parsed = match (AnthResultLineSeed {
+        line_idx: idx,
+        budget: &mut budget,
+    })
+    .deserialize(&mut de)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            if budget.exceeded {
+                return Err(ResultsError::OutputLimitExceeded);
+            }
+            return Err(ResultsError::Malformed(format!(
+                "invalid Anthropic result JSONL on line {}: {e}",
+                idx + 1
+            )));
+        }
+    };
+    de.end().map_err(|e| {
+        ResultsError::Malformed(format!(
+            "invalid Anthropic result JSONL on line {}: {e}",
+            idx + 1
+        ))
+    })?;
+    Ok(parsed)
 }
 
 #[derive(Deserialize)]
@@ -1022,7 +1528,7 @@ fn translate_anthropic_results_inner(
             continue;
         }
         if total_lines >= limits.max_lines {
-            return Err(ResultsError::OutputLimitExceeded);
+            return Err(ResultsError::LineLimitExceeded);
         }
         total_lines += 1;
 
@@ -1102,12 +1608,11 @@ fn translate_anthropic_results_inner(
             continue;
         }
 
-        let parsed: AnthResultLine = json::parse_str(trimmed).map_err(|e| {
-            ResultsError::Malformed(format!(
-                "invalid Anthropic result JSONL on line {}: {e}",
-                idx + 1
-            ))
-        })?;
+        let parsed = parse_anthropic_result_line(
+            trimmed,
+            idx,
+            limits.max_output_bytes.saturating_sub(ok_out.len()),
+        )?;
         let custom_id = parsed.custom_id.filter(|s| !s.is_empty()).ok_or_else(|| {
             ResultsError::Malformed(format!(
                 "Anthropic result line {} missing non-empty `custom_id`",
@@ -1154,32 +1659,8 @@ fn translate_anthropic_results_inner(
                     .unwrap_or(default_model);
                 let stop_reason = msg.stop_reason.as_deref().unwrap_or("end_turn");
 
-                let mut content_text = String::new();
-                let mut tool_calls = Vec::new();
-                for (tc_idx, block) in msg.content.into_iter().enumerate() {
-                    if block.btype.as_deref() == Some("tool_use") {
-                        let id = block
-                            .id
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| format!("call_{idx}_{tc_idx}"));
-                        let name = block.name.unwrap_or_default();
-                        let arguments = encode_json_args_string(block.input.as_ref());
-                        tool_calls.push(OpenAIToolCall {
-                            id,
-                            kind: "function",
-                            function: OpenAIToolCallFn { name, arguments },
-                        });
-                    } else if matches!(block.btype.as_deref(), None | Some("text")) {
-                        if let Some(t) = block.text {
-                            if content_text.is_empty() {
-                                content_text = t;
-                            } else {
-                                content_text.push('\n');
-                                content_text.push_str(&t);
-                            }
-                        }
-                    }
-                }
+                let content_text = msg.content.content_text;
+                let tool_calls = msg.content.tool_calls;
                 let finish_reason = match stop_reason {
                     "max_tokens" => "length",
                     "tool_use" => "tool_calls",
@@ -1667,154 +2148,1185 @@ fn build_gemini_generate_request(body: &Value) -> GemGenReq {
     }
 }
 
-#[derive(Deserialize)]
-struct GemInputMsg {
-    #[serde(default)]
-    role: Option<Value>,
-    #[serde(default)]
-    content: Option<Value>,
+struct OptStrSeed;
+
+impl<'de> DeserializeSeed<'de> for OptStrSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(OptStrVisitor)
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum GemMsgElem {
-    Obj(GemInputMsg),
-    Other(IgnoredAny),
-}
+struct OptStrVisitor;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum GemMessages {
-    Seq(Vec<GemMsgElem>),
-    Other(IgnoredAny),
-}
+impl<'de> Visitor<'de> for OptStrVisitor {
+    type Value = Option<String>;
 
-#[derive(Deserialize)]
-struct GemInputBody {
-    #[serde(default)]
-    instructions: Option<Value>,
-    #[serde(default)]
-    messages: Option<GemMessages>,
-    #[serde(default)]
-    input: Option<Value>,
-    #[serde(default)]
-    prompt: Option<Value>,
-    #[serde(default)]
-    max_completion_tokens: Option<Value>,
-    #[serde(default)]
-    max_output_tokens: Option<Value>,
-    #[serde(default)]
-    max_tokens: Option<Value>,
-    #[serde(default)]
-    temperature: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GemInputLine {
-    custom_id: String,
-    #[serde(rename = "method")]
-    _method: IgnoredAny,
-    url: String,
-    body: GemInputBody,
-}
-
-fn build_gemini_req_from_narrow(body: &GemInputBody) -> GemGenReq {
-    let mut system_parts = Vec::new();
-    let mut turns = Vec::new();
-
-    if let Some(inst) = body.instructions.as_ref().and_then(Value::as_str) {
-        if !inst.is_empty() {
-            system_parts.push(inst.to_owned());
-        }
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
     }
 
-    if let Some(GemMessages::Seq(msgs)) = body.messages.as_ref() {
-        for elem in msgs {
-            let GemMsgElem::Obj(m) = elem else {
-                continue;
-            };
-            let role = m.role.as_ref().and_then(Value::as_str).unwrap_or("user");
-            let content = extract_message_text(m.content.as_ref());
-            if role == "system" || role == "developer" {
-                if !content.is_empty() {
-                    system_parts.push(content);
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        OptStrSeed.deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct OptPosU64Seed;
+
+impl<'de> DeserializeSeed<'de> for OptPosU64Seed {
+    type Value = Option<u64>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(OptPosU64Visitor)
+    }
+}
+
+struct OptPosU64Visitor;
+
+impl<'de> Visitor<'de> for OptPosU64Visitor {
+    type Value = Option<u64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok((v > 0).then_some(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(f64_to_pos_u64(v))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        OptPosU64Seed.deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        match map.next_key_seed(CowKeySeed)? {
+            None => Ok(None),
+            Some(CowKeyToken::NumberToken) => {
+                let lexeme = map.next_value_seed(CowLiteralKeySeed)?;
+                if let Ok(v) = lexeme.parse::<u64>() {
+                    Ok((v > 0).then_some(v))
+                } else {
+                    Ok(lexeme.parse::<f64>().ok().and_then(f64_to_pos_u64))
                 }
-            } else if role == "assistant" {
-                turns.push(("assistant", content));
-            } else {
-                turns.push(("user", content));
+            }
+            Some(CowKeyToken::Literal(_)) => {
+                map.next_value::<IgnoredAny>()?;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
             }
         }
     }
+}
 
-    if let Some(input) = body.input.as_ref() {
-        if let Some(s) = input.as_str() {
-            turns.push(("user", s.to_owned()));
-        } else if let Some(arr) = input.as_array() {
-            for el in arr {
-                if let Some(s) = el.as_str() {
-                    turns.push(("user", s.to_owned()));
-                } else if let Some(obj) = el.as_object() {
-                    if obj.contains_key("content") {
-                        let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-                        let content = extract_message_text(obj.get("content"));
-                        if role == "system" || role == "developer" {
-                            if !content.is_empty() {
-                                system_parts.push(content);
-                            }
-                        } else if role == "assistant" {
-                            turns.push(("assistant", content));
-                        } else {
-                            turns.push(("user", content));
-                        }
-                    } else if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                        turns.push(("user", t.to_owned()));
+struct OptF64Seed;
+
+impl<'de> DeserializeSeed<'de> for OptF64Seed {
+    type Value = Option<f64>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(OptF64Visitor)
+    }
+}
+
+struct OptF64Visitor;
+
+impl<'de> Visitor<'de> for OptF64Visitor {
+    type Value = Option<f64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(v as f64))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Some(v as f64))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(v.is_finite().then_some(v))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        OptF64Seed.deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        match map.next_key_seed(CowKeySeed)? {
+            None => Ok(None),
+            Some(CowKeyToken::NumberToken) => {
+                let lexeme = map.next_value_seed(CowLiteralKeySeed)?;
+                Ok(lexeme.parse::<f64>().ok().filter(|f| f.is_finite()))
+            }
+            Some(CowKeyToken::Literal(_)) => {
+                map.next_value::<IgnoredAny>()?;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+    }
+}
+
+struct ContentPartSeed;
+
+impl<'de> DeserializeSeed<'de> for ContentPartSeed {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(ContentPartVisitor)
+    }
+}
+
+struct ContentPartVisitor;
+
+impl<'de> Visitor<'de> for ContentPartVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a content part string or object")
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        ContentPartSeed.deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut ptype = None::<String>;
+        let mut text = None::<String>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => return Ok(None),
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Ok(None);
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "type" => ptype = map.next_value_seed(OptStrSeed)?,
+                "text" => {
+                    if matches!(
+                        ptype.as_deref(),
+                        None | Some("text" | "input_text" | "output_text")
+                    ) {
+                        text = map.next_value_seed(OptStrSeed)?;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
                     }
                 }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
             }
         }
-    }
 
-    if turns.is_empty() {
-        let fallback = extract_message_text(body.prompt.as_ref());
-        turns.push(("user", fallback));
+        if matches!(
+            ptype.as_deref(),
+            None | Some("text" | "input_text" | "output_text")
+        ) {
+            Ok(text)
+        } else {
+            Ok(None)
+        }
     }
+}
 
-    let system_instruction = (!system_parts.is_empty()).then(|| GemContent {
-        role: None,
-        parts: vec![GemPart {
-            text: system_parts.join("\n\n"),
-        }],
-    });
-    let contents = turns
-        .into_iter()
-        .map(|(role, text)| GemContent {
-            role: Some(if role == "assistant" { "model" } else { "user" }),
-            parts: vec![GemPart { text }],
+struct ContentExtractSeed<'b> {
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for ContentExtractSeed<'_> {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(ContentExtractVisitor {
+            budget: self.budget,
         })
-        .collect();
-    let max_output_tokens = [
-        body.max_completion_tokens
-            .as_ref()
-            .and_then(value_to_pos_u64),
-        body.max_output_tokens.as_ref().and_then(value_to_pos_u64),
-        body.max_tokens.as_ref().and_then(value_to_pos_u64),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
-    let temperature = body.temperature.as_ref().and_then(Value::as_f64);
-    let generation_config =
-        (max_output_tokens.is_some() || temperature.is_some()).then_some(GemGenConfig {
-            max_output_tokens,
-            temperature,
-        });
-    GemGenReq {
-        system_instruction,
-        contents,
-        generation_config,
     }
+}
+
+struct ContentExtractVisitor<'b> {
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for ContentExtractVisitor<'_> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("message content")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        let mut out = String::new();
+        if !push_text_budgeted(&mut out, v, self.budget) {
+            return Err(de::Error::custom("translated Gemini JSONL too large"));
+        }
+        Ok(out)
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.visit_str(&v)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(String::new())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(String::new())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(String::new())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(String::new())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(String::new())
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(String::new())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        ContentExtractSeed {
+            budget: self.budget,
+        }
+        .deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = String::new();
+        while let Some(part) = seq.next_element_seed(ContentPartSeed)? {
+            if let Some(t) = part {
+                if !push_text_budgeted(&mut out, &t, &mut *self.budget) {
+                    return Err(de::Error::custom("translated Gemini JSONL too large"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(String::new())
+    }
+}
+
+fn push_gem_role_slot<E: de::Error>(
+    role: Option<String>,
+    content: String,
+    system_parts: &mut Vec<String>,
+    turns: &mut Vec<(&'static str, String)>,
+    budget: &mut ByteBudget,
+) -> Result<(), E> {
+    let role_str = role.as_deref().unwrap_or("user");
+    if role_str == "system" || role_str == "developer" {
+        if !content.is_empty() {
+            system_parts.push(content);
+        }
+    } else {
+        let cost = GEM_TURN_MIN_BYTES.saturating_add(usize::from(!turns.is_empty()));
+        if !budget.spend(cost) {
+            return Err(de::Error::custom("translated Gemini JSONL too large"));
+        }
+        if role_str == "assistant" {
+            turns.push(("assistant", content));
+        } else {
+            turns.push(("user", content));
+        }
+    }
+    Ok(())
+}
+
+struct GemMsgElemSeed<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemMsgElemSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(GemMsgElemVisitor {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemMsgElemVisitor<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemMsgElemVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a message element")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        GemMsgElemSeed {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        }
+        .deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut role = None::<String>;
+        let mut content = String::new();
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Ok(());
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "role" => role = map.next_value_seed(OptStrSeed)?,
+                "content" => {
+                    content = map.next_value_seed(ContentExtractSeed {
+                        budget: &mut *self.budget,
+                    })?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        push_gem_role_slot(role, content, self.system_parts, self.turns, self.budget)
+    }
+}
+
+struct GemMessagesFieldSeed<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemMessagesFieldSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(GemMessagesFieldVisitor {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemMessagesFieldVisitor<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemMessagesFieldVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a messages array")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        GemMessagesFieldSeed {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        }
+        .deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(GemMsgElemSeed {
+                system_parts: &mut *self.system_parts,
+                turns: &mut *self.turns,
+                budget: &mut *self.budget,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct GemInputElemSeed<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemInputElemSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(GemInputElemVisitor {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemInputElemVisitor<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemInputElemVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an input array element")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        let mut s = String::new();
+        if !push_text_budgeted(&mut s, v, self.budget) {
+            return Err(de::Error::custom("translated Gemini JSONL too large"));
+        }
+        let cost = GEM_TURN_MIN_BYTES.saturating_add(usize::from(!self.turns.is_empty()));
+        if !self.budget.spend(cost) {
+            return Err(de::Error::custom("translated Gemini JSONL too large"));
+        }
+        self.turns.push(("user", s));
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
+        self.visit_str(&v)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        GemInputElemSeed {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        }
+        .deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut has_content = false;
+        let mut role = None::<String>;
+        let mut content = String::new();
+        let mut text = None::<String>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => return Ok(()),
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Ok(());
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "role" => role = map.next_value_seed(OptStrSeed)?,
+                "content" => {
+                    has_content = true;
+                    content = map.next_value_seed(ContentExtractSeed {
+                        budget: &mut *self.budget,
+                    })?;
+                }
+                "text" => text = map.next_value_seed(OptStrSeed)?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        if has_content {
+            push_gem_role_slot(role, content, self.system_parts, self.turns, self.budget)?;
+        } else if let Some(t) = text {
+            let mut s = String::new();
+            if !push_text_budgeted(&mut s, &t, self.budget) {
+                return Err(de::Error::custom("translated Gemini JSONL too large"));
+            }
+            let cost = GEM_TURN_MIN_BYTES.saturating_add(usize::from(!self.turns.is_empty()));
+            if !self.budget.spend(cost) {
+                return Err(de::Error::custom("translated Gemini JSONL too large"));
+            }
+            self.turns.push(("user", s));
+        }
+        Ok(())
+    }
+}
+
+struct GemInputFieldSeed<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemInputFieldSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(GemInputFieldVisitor {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemInputFieldVisitor<'b> {
+    system_parts: &'b mut Vec<String>,
+    turns: &'b mut Vec<(&'static str, String)>,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemInputFieldVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an input string or array")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        let mut s = String::new();
+        if !push_text_budgeted(&mut s, v, self.budget) {
+            return Err(de::Error::custom("translated Gemini JSONL too large"));
+        }
+        let cost = GEM_TURN_MIN_BYTES.saturating_add(usize::from(!self.turns.is_empty()));
+        if !self.budget.spend(cost) {
+            return Err(de::Error::custom("translated Gemini JSONL too large"));
+        }
+        self.turns.push(("user", s));
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
+        self.visit_str(&v)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        GemInputFieldSeed {
+            system_parts: self.system_parts,
+            turns: self.turns,
+            budget: self.budget,
+        }
+        .deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(GemInputElemSeed {
+                system_parts: &mut *self.system_parts,
+                turns: &mut *self.turns,
+                budget: &mut *self.budget,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct GemInputBodySeed<'b> {
+    budget: &'b mut ByteBudget,
+    prompt_cap: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for GemInputBodySeed<'_> {
+    type Value = GemGenReq;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(GemInputBodyVisitor {
+            budget: self.budget,
+            prompt_cap: self.prompt_cap,
+        })
+    }
+}
+
+struct GemInputBodyVisitor<'b> {
+    budget: &'b mut ByteBudget,
+    prompt_cap: usize,
+}
+
+impl<'de> Visitor<'de> for GemInputBodyVisitor<'_> {
+    type Value = GemGenReq;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a batch request body object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut system_inst = None::<String>;
+        let mut system_msgs = Vec::new();
+        let mut turns_msgs = Vec::new();
+        let mut system_input = Vec::new();
+        let mut turns_input = Vec::new();
+        let mut prompt = None::<String>;
+        let mut max_completion_tokens = None::<u64>;
+        let mut max_output_tokens = None::<u64>;
+        let mut max_tokens = None::<u64>;
+        let mut temperature = None::<f64>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected request body object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "instructions" => {
+                    if let Some(inst) = map.next_value_seed(OptStrSeed)? {
+                        if !inst.is_empty() {
+                            let mut s = String::new();
+                            if !push_text_budgeted(&mut s, &inst, self.budget) {
+                                return Err(de::Error::custom("translated Gemini JSONL too large"));
+                            }
+                            system_inst = Some(s);
+                        }
+                    }
+                }
+                "messages" => {
+                    map.next_value_seed(GemMessagesFieldSeed {
+                        system_parts: &mut system_msgs,
+                        turns: &mut turns_msgs,
+                        budget: &mut *self.budget,
+                    })?;
+                }
+                "input" => {
+                    map.next_value_seed(GemInputFieldSeed {
+                        system_parts: &mut system_input,
+                        turns: &mut turns_input,
+                        budget: &mut *self.budget,
+                    })?;
+                }
+                "prompt" => {
+                    let mut pbudget = ByteBudget::new(self.prompt_cap);
+                    let p = map.next_value_seed(ContentExtractSeed {
+                        budget: &mut pbudget,
+                    });
+                    if pbudget.exceeded {
+                        self.budget.exceeded = true;
+                    }
+                    prompt = Some(p?);
+                }
+                "max_completion_tokens" => {
+                    max_completion_tokens = map.next_value_seed(OptPosU64Seed)?;
+                }
+                "max_output_tokens" => {
+                    max_output_tokens = map.next_value_seed(OptPosU64Seed)?;
+                }
+                "max_tokens" => {
+                    max_tokens = map.next_value_seed(OptPosU64Seed)?;
+                }
+                "temperature" => {
+                    temperature = map.next_value_seed(OptF64Seed)?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        let mut system_parts = Vec::with_capacity(
+            usize::from(system_inst.is_some()) + system_msgs.len() + system_input.len(),
+        );
+        if let Some(inst) = system_inst {
+            system_parts.push(inst);
+        }
+        system_parts.extend(system_msgs);
+        system_parts.extend(system_input);
+
+        let mut turns = Vec::with_capacity(turns_msgs.len() + turns_input.len());
+        turns.extend(turns_msgs);
+        turns.extend(turns_input);
+        if turns.is_empty() {
+            turns.push(("user", prompt.unwrap_or_default()));
+        }
+
+        let system_instruction = (!system_parts.is_empty()).then(|| GemContent {
+            role: None,
+            parts: vec![GemPart {
+                text: system_parts.join("\n\n"),
+            }],
+        });
+        let contents = turns
+            .into_iter()
+            .map(|(role, text)| GemContent {
+                role: Some(if role == "assistant" { "model" } else { "user" }),
+                parts: vec![GemPart { text }],
+            })
+            .collect();
+        let out_cap = [max_completion_tokens, max_output_tokens, max_tokens]
+            .into_iter()
+            .flatten()
+            .max();
+        let generation_config =
+            (out_cap.is_some() || temperature.is_some()).then_some(GemGenConfig {
+                max_output_tokens: out_cap,
+                temperature,
+            });
+        Ok(GemGenReq {
+            system_instruction,
+            contents,
+            generation_config,
+        })
+    }
+}
+
+struct GemParsedInputLine {
+    custom_id: String,
+    url: String,
+    request: GemGenReq,
+}
+
+struct GemInputLineSeed<'b> {
+    budget: &'b mut ByteBudget,
+    prompt_cap: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for GemInputLineSeed<'_> {
+    type Value = GemParsedInputLine;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(GemInputLineVisitor {
+            budget: self.budget,
+            prompt_cap: self.prompt_cap,
+        })
+    }
+}
+
+struct GemInputLineVisitor<'b> {
+    budget: &'b mut ByteBudget,
+    prompt_cap: usize,
+}
+
+impl<'de> Visitor<'de> for GemInputLineVisitor<'_> {
+    type Value = GemParsedInputLine;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a batch JSONL input object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut custom_id = None::<String>;
+        let mut has_method = false;
+        let mut url = None::<String>;
+        let mut request = None::<GemGenReq>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected batch JSONL input object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "custom_id" => {
+                    if custom_id.is_some() {
+                        return Err(de::Error::duplicate_field("custom_id"));
+                    }
+                    custom_id = Some(map.next_value()?);
+                }
+                "method" => {
+                    if has_method {
+                        return Err(de::Error::duplicate_field("method"));
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                    has_method = true;
+                }
+                "url" => {
+                    if url.is_some() {
+                        return Err(de::Error::duplicate_field("url"));
+                    }
+                    url = Some(map.next_value()?);
+                }
+                "body" => {
+                    if request.is_some() {
+                        return Err(de::Error::duplicate_field("body"));
+                    }
+                    request = Some(map.next_value_seed(GemInputBodySeed {
+                        budget: &mut *self.budget,
+                        prompt_cap: self.prompt_cap,
+                    })?);
+                }
+                other => {
+                    return Err(de::Error::unknown_field(
+                        other,
+                        &["custom_id", "method", "url", "body"],
+                    ));
+                }
+            }
+        }
+
+        if !has_method {
+            return Err(de::Error::missing_field("method"));
+        }
+        Ok(GemParsedInputLine {
+            custom_id: custom_id.ok_or_else(|| de::Error::missing_field("custom_id"))?,
+            url: url.ok_or_else(|| de::Error::missing_field("url"))?,
+            request: request.ok_or_else(|| de::Error::missing_field("body"))?,
+        })
+    }
+}
+
+fn parse_gemini_input_line(
+    trimmed: &str,
+    idx: usize,
+    remaining_bytes: usize,
+    max_bytes: usize,
+) -> Result<GemParsedInputLine, GeminiTranslateError> {
+    if json::exceeds_max_depth(trimmed.as_bytes(), json::MAX_JSON_DEPTH) {
+        return Err(GeminiTranslateError::Invalid(format!(
+            "invalid JSONL item on line {}: JSON nesting exceeds maximum depth",
+            idx + 1
+        )));
+    }
+    let mut budget = ByteBudget::new(remaining_bytes);
+    let mut de = json::Deserializer::from_str(trimmed);
+    de.disable_recursion_limit();
+    let parsed = match (GemInputLineSeed {
+        budget: &mut budget,
+        prompt_cap: max_bytes,
+    })
+    .deserialize(&mut de)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            if budget.exceeded {
+                return Err(GeminiTranslateError::TooLarge(format!(
+                    "translated Gemini JSONL exceeds max_file_bytes (> {max_bytes})"
+                )));
+            }
+            return Err(GeminiTranslateError::Invalid(format!(
+                "invalid JSONL item on line {}: {e}",
+                idx + 1
+            )));
+        }
+    };
+    de.end().map_err(|e| {
+        GeminiTranslateError::Invalid(format!("invalid JSONL item on line {}: {e}", idx + 1))
+    })?;
+    Ok(parsed)
 }
 
 fn push_gemini_jsonl_line<T: Serialize>(
@@ -1822,16 +3334,26 @@ fn push_gemini_jsonl_line<T: Serialize>(
     max_bytes: usize,
     translated: &T,
 ) -> Result<(), GeminiTranslateError> {
-    let encoded = json::to_vec(translated).map_err(|_| {
-        GeminiTranslateError::Invalid(String::from("failed to encode Gemini JSONL request line"))
-    })?;
-    if out.len().saturating_add(encoded.len()).saturating_add(1) > max_bytes {
+    let mut writer = BoundedVecWriter {
+        out,
+        max_bytes: max_bytes.saturating_sub(1),
+        exceeded: false,
+    };
+    let res = json::to_writer(&mut writer, translated);
+    let exceeded = writer.exceeded;
+    if exceeded {
         return Err(GeminiTranslateError::TooLarge(format!(
-            "translated Gemini JSONL exceeds max_file_bytes ({} > {max_bytes})",
-            out.len().saturating_add(encoded.len()).saturating_add(1)
+            "translated Gemini JSONL exceeds max_file_bytes (> {max_bytes})"
         )));
     }
-    out.extend_from_slice(&encoded);
+    res.map_err(|_| {
+        GeminiTranslateError::Invalid(String::from("failed to encode Gemini JSONL request line"))
+    })?;
+    if out.len().saturating_add(1) > max_bytes {
+        return Err(GeminiTranslateError::TooLarge(format!(
+            "translated Gemini JSONL exceeds max_file_bytes (> {max_bytes})"
+        )));
+    }
     out.push(b'\n');
     Ok(())
 }
@@ -1893,9 +3415,8 @@ pub(crate) fn translate_openai_items_and_suffix_to_gemini_jsonl_bounded(
         if trimmed.is_empty() {
             continue;
         }
-        let item: GemInputLine = json::parse_str(trimmed).map_err(|e| {
-            GeminiTranslateError::Invalid(format!("invalid JSONL item on line {}: {e}", idx + 1))
-        })?;
+        let item =
+            parse_gemini_input_line(trimmed, idx, max_bytes.saturating_sub(out.len()), max_bytes)?;
         if !is_supported_text_endpoint(&item.url) {
             return Err(GeminiTranslateError::Invalid(format!(
                 "endpoint `{}` is not supported for provider `gemini`",
@@ -1904,7 +3425,7 @@ pub(crate) fn translate_openai_items_and_suffix_to_gemini_jsonl_bounded(
         }
         let translated = GemJsonlLine {
             key: &item.custom_id,
-            request: build_gemini_req_from_narrow(&item.body),
+            request: item.request,
         };
         push_gemini_jsonl_line(&mut out, max_bytes, &translated)?;
         count += 1;
@@ -2073,16 +3594,589 @@ fn accumulate_gemini_usage(
     (in_tok, out_tok, cached_tok, thought_tok)
 }
 
-#[derive(Deserialize)]
-struct GemResultLine {
-    #[serde(default)]
+#[derive(Default)]
+struct GemFoldedParts {
+    content_text: String,
+    tool_calls: Vec<OpenAIToolCall>,
+}
+
+struct GemParsedCandidate {
+    content: Option<GemFoldedParts>,
+    finish_reason: Option<String>,
+}
+
+struct GemParsedResponse {
+    response_id: Option<String>,
+    model_version: Option<String>,
+    first_candidate: Option<GemParsedCandidate>,
+    usage_metadata: Option<GemUsageMeta>,
+}
+
+struct GemParsedLine {
     key: Option<String>,
-    #[serde(default)]
-    response: Option<GemResultResponse>,
-    #[serde(default)]
+    response: Option<GemParsedResponse>,
     status: Option<GemResultStatus>,
-    #[serde(default)]
     error: Option<GemResultStatus>,
+}
+
+struct GemFnCallSeed;
+
+impl<'de> DeserializeSeed<'de> for GemFnCallSeed {
+    type Value = (String, Option<&'de RawValue>);
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(GemFnCallVisitor)
+    }
+}
+
+struct GemFnCallVisitor;
+
+impl<'de> Visitor<'de> for GemFnCallVisitor {
+    type Value = (String, Option<&'de RawValue>);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Gemini functionCall object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut name = None::<String>;
+        let mut args = None::<&'de RawValue>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Gemini functionCall object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "name" => name = Some(map.next_value()?),
+                "args" => args = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        let name = name.ok_or_else(|| de::Error::missing_field("name"))?;
+        Ok((name, args))
+    }
+}
+
+struct GemPartSeed<'b> {
+    line_idx: usize,
+    part_idx: usize,
+    folded: &'b mut GemFoldedParts,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemPartSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(GemPartVisitor {
+            line_idx: self.line_idx,
+            part_idx: self.part_idx,
+            folded: self.folded,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemPartVisitor<'b> {
+    line_idx: usize,
+    part_idx: usize,
+    folded: &'b mut GemFoldedParts,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemPartVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Gemini candidate part object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut thought = false;
+        let mut text = None::<String>;
+        let mut function_call = None::<(String, Option<&'de RawValue>)>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Gemini candidate part object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "thought" => thought = map.next_value()?,
+                "text" => text = map.next_value()?,
+                "functionCall" => function_call = map.next_value_seed(OptSeed(GemFnCallSeed))?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        if !thought {
+            if let Some(t) = text {
+                if !push_text_budgeted(&mut self.folded.content_text, &t, self.budget) {
+                    return Err(de::Error::custom("output limit exceeded"));
+                }
+            }
+        }
+        if let Some((name, raw_args)) = function_call {
+            let call_id = format!("call_{}_{}", self.line_idx, self.part_idx);
+            let args = raw_args.map_or("{}", RawValue::get);
+            if !spend_tool_call_budget(&call_id, &name, args, self.budget) {
+                return Err(de::Error::custom("output limit exceeded"));
+            }
+            self.folded.tool_calls.push(OpenAIToolCall {
+                id: call_id,
+                kind: "function",
+                function: OpenAIToolCallFn {
+                    name,
+                    arguments: args.to_owned(),
+                },
+            });
+        }
+        Ok(())
+    }
+}
+
+struct GemPartsSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemPartsSeed<'_> {
+    type Value = GemFoldedParts;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(GemPartsVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemPartsVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemPartsVisitor<'_> {
+    type Value = GemFoldedParts;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of Gemini candidate parts")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut folded = GemFoldedParts::default();
+        let mut part_idx = 0usize;
+        while seq
+            .next_element_seed(GemPartSeed {
+                line_idx: self.line_idx,
+                part_idx,
+                folded: &mut folded,
+                budget: &mut *self.budget,
+            })?
+            .is_some()
+        {
+            part_idx = part_idx.saturating_add(1);
+        }
+        Ok(folded)
+    }
+}
+
+struct GemCandContentSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemCandContentSeed<'_> {
+    type Value = GemFoldedParts;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(GemCandContentVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemCandContentVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemCandContentVisitor<'_> {
+    type Value = GemFoldedParts;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Gemini candidate content object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut parts = GemFoldedParts::default();
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Gemini content object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            if key.as_ref() == "parts" {
+                parts = map.next_value_seed(GemPartsSeed {
+                    line_idx: self.line_idx,
+                    budget: &mut *self.budget,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+
+        Ok(parts)
+    }
+}
+
+struct GemCandidateSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemCandidateSeed<'_> {
+    type Value = GemParsedCandidate;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(GemCandidateVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemCandidateVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemCandidateVisitor<'_> {
+    type Value = GemParsedCandidate;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Gemini candidate object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut content = None::<GemFoldedParts>;
+        let mut finish_reason = None::<String>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Gemini candidate object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "content" => {
+                    content = map.next_value_seed(OptSeed(GemCandContentSeed {
+                        line_idx: self.line_idx,
+                        budget: &mut *self.budget,
+                    }))?;
+                }
+                "finishReason" => finish_reason = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(GemParsedCandidate {
+            content,
+            finish_reason,
+        })
+    }
+}
+
+struct GemFirstCandidateSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemFirstCandidateSeed<'_> {
+    type Value = Option<GemParsedCandidate>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(GemFirstCandidateVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemFirstCandidateVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemFirstCandidateVisitor<'_> {
+    type Value = Option<GemParsedCandidate>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of Gemini candidates")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let first = seq.next_element_seed(GemCandidateSeed {
+            line_idx: self.line_idx,
+            budget: &mut *self.budget,
+        })?;
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(first)
+    }
+}
+
+struct GemResponseSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemResponseSeed<'_> {
+    type Value = GemParsedResponse;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(GemResponseVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemResponseVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemResponseVisitor<'_> {
+    type Value = GemParsedResponse;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Gemini response object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut response_id = None::<String>;
+        let mut model_version = None::<String>;
+        let mut first_candidate = None::<GemParsedCandidate>;
+        let mut usage_metadata = None::<GemUsageMeta>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Gemini response object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "responseId" => response_id = map.next_value()?,
+                "modelVersion" => model_version = map.next_value()?,
+                "candidates" => {
+                    first_candidate = map.next_value_seed(GemFirstCandidateSeed {
+                        line_idx: self.line_idx,
+                        budget: &mut *self.budget,
+                    })?;
+                }
+                "usageMetadata" => usage_metadata = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(GemParsedResponse {
+            response_id,
+            model_version,
+            first_candidate,
+            usage_metadata,
+        })
+    }
+}
+
+struct GemResultLineSeed<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for GemResultLineSeed<'_> {
+    type Value = GemParsedLine;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(GemResultLineVisitor {
+            line_idx: self.line_idx,
+            budget: self.budget,
+        })
+    }
+}
+
+struct GemResultLineVisitor<'b> {
+    line_idx: usize,
+    budget: &'b mut ByteBudget,
+}
+
+impl<'de> Visitor<'de> for GemResultLineVisitor<'_> {
+    type Value = GemParsedLine;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a Gemini batch result JSONL object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut key_val = None::<String>;
+        let mut response = None::<GemParsedResponse>;
+        let mut status = None::<GemResultStatus>;
+        let mut error = None::<GemResultStatus>;
+        let mut first = true;
+
+        loop {
+            let key = if first {
+                first = false;
+                match map.next_key_seed(CowKeySeed)? {
+                    None => break,
+                    Some(CowKeyToken::NumberToken) => {
+                        map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::custom("expected Gemini result object"));
+                    }
+                    Some(CowKeyToken::Literal(k)) => k,
+                }
+            } else {
+                match map.next_key_seed(CowLiteralKeySeed)? {
+                    None => break,
+                    Some(k) => k,
+                }
+            };
+            match key.as_ref() {
+                "key" => key_val = map.next_value()?,
+                "response" => {
+                    response = map.next_value_seed(OptSeed(GemResponseSeed {
+                        line_idx: self.line_idx,
+                        budget: &mut *self.budget,
+                    }))?;
+                }
+                "status" => status = map.next_value()?,
+                "error" => error = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(GemParsedLine {
+            key: key_val,
+            response,
+            status,
+            error,
+        })
+    }
+}
+
+fn parse_gemini_result_line(
+    trimmed: &str,
+    idx: usize,
+    remaining_bytes: usize,
+) -> Result<GemParsedLine, ResultsError> {
+    if json::exceeds_max_depth(trimmed.as_bytes(), json::MAX_JSON_DEPTH) {
+        return Err(ResultsError::Malformed(format!(
+            "Gemini result line {} exceeds maximum JSON depth",
+            idx + 1
+        )));
+    }
+    let mut budget = ByteBudget::new(remaining_bytes);
+    let mut de = json::Deserializer::from_str(trimmed);
+    de.disable_recursion_limit();
+    let parsed = match (GemResultLineSeed {
+        line_idx: idx,
+        budget: &mut budget,
+    })
+    .deserialize(&mut de)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            if budget.exceeded {
+                return Err(ResultsError::OutputLimitExceeded);
+            }
+            return Err(ResultsError::Malformed(format!(
+                "invalid Gemini result JSONL on line {}: {e}",
+                idx + 1
+            )));
+        }
+    };
+    de.end().map_err(|e| {
+        ResultsError::Malformed(format!(
+            "invalid Gemini result JSONL on line {}: {e}",
+            idx + 1
+        ))
+    })?;
+    Ok(parsed)
 }
 
 #[derive(Deserialize)]
@@ -2091,52 +4185,6 @@ struct GemResultStatus {
     code: Option<i64>,
     #[serde(default)]
     message: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GemResultResponse {
-    #[serde(default)]
-    response_id: Option<String>,
-    #[serde(default)]
-    model_version: Option<String>,
-    #[serde(default)]
-    candidates: Vec<GemCandidate>,
-    #[serde(default)]
-    usage_metadata: Option<GemUsageMeta>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GemCandidate {
-    #[serde(default)]
-    content: Option<GemCandidateContent>,
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GemCandidateContent {
-    #[serde(default)]
-    parts: Vec<GemCandidatePart>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GemCandidatePart {
-    #[serde(default)]
-    thought: bool,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    function_call: Option<GemFunctionCall>,
-}
-
-#[derive(Deserialize)]
-struct GemFunctionCall {
-    name: String,
-    #[serde(default)]
-    args: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -2198,7 +4246,7 @@ fn translate_gemini_results_inner(
             continue;
         }
         if total_lines >= limits.max_lines {
-            return Err(ResultsError::OutputLimitExceeded);
+            return Err(ResultsError::LineLimitExceeded);
         }
         total_lines += 1;
 
@@ -2252,12 +4300,11 @@ fn translate_gemini_results_inner(
             continue;
         }
 
-        let parsed: GemResultLine = json::parse_str(trimmed).map_err(|e| {
-            ResultsError::Malformed(format!(
-                "invalid Gemini result JSONL on line {}: {e}",
-                idx + 1
-            ))
-        })?;
+        let parsed = parse_gemini_result_line(
+            trimmed,
+            idx,
+            limits.max_output_bytes.saturating_sub(ok_out.len()),
+        )?;
         let custom_id = parsed.key.filter(|s| !s.is_empty()).ok_or_else(|| {
             ResultsError::Malformed(format!(
                 "Gemini result line {} missing non-empty `key`",
@@ -2299,34 +4346,13 @@ fn translate_gemini_results_inner(
                 let mut content_text = String::new();
                 let mut tool_calls = Vec::new();
                 let mut raw_finish = String::new();
-                if let Some(cand) = resp.candidates.into_iter().next() {
+                if let Some(cand) = resp.first_candidate {
                     if let Some(fr) = cand.finish_reason {
                         raw_finish = fr;
                     }
-                    if let Some(c) = cand.content {
-                        for (tc_idx, part) in c.parts.into_iter().enumerate() {
-                            if !part.thought {
-                                if let Some(t) = part.text {
-                                    if content_text.is_empty() {
-                                        content_text = t;
-                                    } else {
-                                        content_text.push('\n');
-                                        content_text.push_str(&t);
-                                    }
-                                }
-                            }
-                            if let Some(fc) = part.function_call {
-                                let arguments = encode_json_args_string(fc.args.as_ref());
-                                tool_calls.push(OpenAIToolCall {
-                                    id: format!("call_{idx}_{tc_idx}"),
-                                    kind: "function",
-                                    function: OpenAIToolCallFn {
-                                        name: fc.name,
-                                        arguments,
-                                    },
-                                });
-                            }
-                        }
+                    if let Some(parts) = cand.content {
+                        content_text = parts.content_text;
+                        tool_calls = parts.tool_calls;
                     }
                 }
                 let finish_reason = match raw_finish.as_str() {
@@ -2510,12 +4536,13 @@ fn translate_gemini_response(
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| String::from("gemini_batch_error"));
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Gemini batch failed")
-                .to_owned();
+            let message = sanitize_provider_error(
+                err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Gemini batch failed"),
+            );
             BatchErrors {
                 object: String::from("list"),
                 data: vec![BatchError {
@@ -2647,8 +4674,10 @@ fn translate_gemini_response(
         input_file_id: ctx.input_file_id.to_owned(),
         completion_window: ctx.completion_window.to_owned(),
         status,
-        output_file_id: (status == BatchStatus::Completed && results_path.is_some())
-            .then(|| format!("file-out-{}", ctx.busbar_batch_id)),
+        output_file_id: ((status == BatchStatus::Completed
+            || (status.is_terminal() && completed > 0))
+            && results_path.is_some())
+        .then(|| format!("file-out-{}", ctx.busbar_batch_id)),
         error_file_id: (status.is_terminal() && failed > 0 && results_path.is_some())
             .then(|| format!("file-err-{}", ctx.busbar_batch_id)),
         created_at,
@@ -2821,7 +4850,7 @@ fn translate_bedrock_response(
             object: String::from("list"),
             data: vec![BatchError {
                 code: String::from("bedrock_job_failed"),
-                message: msg.to_owned(),
+                message: sanitize_provider_error(msg),
                 param: None,
                 line: None,
             }],
@@ -2873,6 +4902,40 @@ fn translate_bedrock_response(
     })
 }
 
+pub(crate) fn sanitize_provider_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(1024));
+    let mut i = 0usize;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        let is_arn =
+            rest.starts_with("arn:") && (i == 0 || !raw.as_bytes()[i - 1].is_ascii_alphanumeric());
+        let is_s3 = rest.starts_with("s3://");
+        if is_arn || is_s3 {
+            out.push_str("[redacted]");
+            let mut end = i;
+            while end < raw.len() {
+                let b = raw.as_bytes()[end];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b',' | b';' | b']' | b'}' | b')')
+                {
+                    break;
+                }
+                end += 1;
+            }
+            i = end;
+        } else {
+            let ch = rest.chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        if out.len() >= 1024 {
+            break;
+        }
+    }
+    truncate_utf8(&mut out, 1024);
+    out
+}
+
 pub(crate) fn truncate_utf8(s: &mut String, max_bytes: usize) {
     if s.len() <= max_bytes {
         return;
@@ -2888,6 +4951,10 @@ pub(crate) fn bound_batch_errors(errors: &mut Option<BatchErrors>) {
     let Some(errs) = errors.as_mut() else {
         return;
     };
+    if errs.object != "list" {
+        errs.object.clear();
+        errs.object.push_str("list");
+    }
     errs.data.truncate(32);
     for entry in &mut errs.data {
         truncate_utf8(&mut entry.code, 128);

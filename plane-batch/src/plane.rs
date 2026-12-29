@@ -32,9 +32,9 @@ use crate::state::{
 };
 use crate::translate::{
     aggregate_anthropic_results_usage, aggregate_gemini_results_usage, is_safe_gemini_resource,
-    is_safe_path_id, is_supported_text_endpoint, join_path, translate_anthropic_results_projection,
-    translate_batch_response, translate_cancel_batch, translate_create_batch_bounded,
-    translate_gemini_results_projection, translate_get_batch,
+    is_safe_path_id, is_supported_text_endpoint, join_path, sanitize_provider_error,
+    translate_anthropic_results_projection, translate_batch_response, translate_cancel_batch,
+    translate_create_batch_bounded, translate_gemini_results_projection, translate_get_batch,
     translate_openai_items_and_suffix_to_gemini_jsonl_bounded,
     translate_openai_items_to_gemini_jsonl_bounded, translate_openai_jsonl_to_gemini_jsonl_bounded,
     truncate_utf8, validate_anthropic_items, BatchResponseCtx, CreateBatchInput,
@@ -2087,9 +2087,12 @@ impl BatchPlane {
                                 || f.purpose != "batch_output"
                         });
                     if raw_passthrough_gate {
-                        if s.upstream_output_gate_overflow
-                            || s.upstream_body.len().saturating_add(p.bytes.len())
-                                > MAX_PROJECTION_BYTES
+                        let next_len = s.upstream_body.len().saturating_add(p.bytes.len());
+                        let file_cap = self.settings.limits.max_file_bytes;
+                        if s.upstream_overflow || next_len > file_cap {
+                            s.upstream_body = Vec::new();
+                            s.upstream_overflow = true;
+                        } else if s.upstream_output_gate_overflow || next_len > MAX_PROJECTION_BYTES
                         {
                             s.upstream_body = Vec::new();
                             s.upstream_output_gate_overflow = true;
@@ -2191,17 +2194,6 @@ impl BatchPlane {
             s.phase = Phase::Done;
             return Ok(());
         }
-        if s.upstream_output_gate_overflow {
-            s.upstream_body = Vec::new();
-            let fid = s
-                .file_rec
-                .as_ref()
-                .map(|f| f.id.as_str())
-                .unwrap_or(&s.resource_id);
-            respond_output_gate_limit(out, fid)?;
-            s.phase = Phase::Done;
-            return Ok(());
-        }
         if s.upstream_overflow {
             s.upstream_body = Vec::new();
             out.attempt(
@@ -2222,6 +2214,17 @@ impl BatchPlane {
                     Some("upstream_response_too_large"),
                 )?;
             }
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+        if s.upstream_output_gate_overflow {
+            s.upstream_body = Vec::new();
+            let fid = s
+                .file_rec
+                .as_ref()
+                .map(|f| f.id.as_str())
+                .unwrap_or(&s.resource_id);
+            respond_output_gate_limit(out, fid)?;
             s.phase = Phase::Done;
             return Ok(());
         }
@@ -2421,8 +2424,10 @@ impl BatchPlane {
         };
         let raw_body = std::mem::take(&mut s.upstream_body);
         let now = cx.services().now_s();
+        let gate_cap_is_stricter =
+            s.want_output_gate && MAX_PROJECTION_BYTES < self.settings.limits.max_file_bytes;
         let max_output_bytes = if s.want_output_gate {
-            MAX_PROJECTION_BYTES
+            MAX_PROJECTION_BYTES.min(self.settings.limits.max_file_bytes)
         } else {
             self.settings.limits.max_file_bytes
         };
@@ -2434,6 +2439,7 @@ impl BatchPlane {
 
         let mut settled_now = false;
         let mut settled_usage = None::<BatchUsage>;
+        let mut settled_completed = 0u64;
         let body_bytes = if frec.purpose == "batch_output" {
             match Protocol::parse(&frec.protocol) {
                 Some(Protocol::Anthropic) => {
@@ -2449,7 +2455,7 @@ impl BatchPlane {
                         ) {
                             Ok(res) => res,
                             Err(ResultsError::OutputLimitExceeded) => {
-                                if s.want_output_gate {
+                                if gate_cap_is_stricter {
                                     respond_output_gate_limit(out, &frec.id)?;
                                 } else {
                                     fail_bad_gateway_code(
@@ -2459,6 +2465,16 @@ impl BatchPlane {
                                         "upstream_response_too_large",
                                     )?;
                                 }
+                                s.phase = Phase::Done;
+                                return Ok(());
+                            }
+                            Err(ResultsError::LineLimitExceeded) => {
+                                fail_bad_gateway_code(
+                                    out,
+                                    s.is_recovery,
+                                    "upstream batch response exceeded gateway line limit",
+                                    "upstream_response_too_large",
+                                )?;
                                 s.phase = Phase::Done;
                                 return Ok(());
                             }
@@ -2483,6 +2499,7 @@ impl BatchPlane {
                     }
                     if !frec.is_error_projection && !frec.usage_settled {
                         if let Some(wref) = frec.work_ref.as_deref() {
+                            let completed_requests = frec.item_count.max(succeeded_count);
                             emit_run_usage(
                                 cx,
                                 out,
@@ -2491,11 +2508,12 @@ impl BatchPlane {
                                     evidence_bytes: &raw_body,
                                     usage: Some(&usage),
                                     cache_write_tokens,
-                                    completed_requests: frec.item_count,
+                                    completed_requests,
                                 },
                             )?;
                             settled_now = true;
                             settled_usage = Some(usage);
+                            settled_completed = completed_requests;
                         }
                     }
                     drop(raw_body);
@@ -2514,7 +2532,7 @@ impl BatchPlane {
                         ) {
                             Ok(res) => res,
                             Err(ResultsError::OutputLimitExceeded) => {
-                                if s.want_output_gate {
+                                if gate_cap_is_stricter {
                                     respond_output_gate_limit(out, &frec.id)?;
                                 } else {
                                     fail_bad_gateway_code(
@@ -2524,6 +2542,16 @@ impl BatchPlane {
                                         "upstream_response_too_large",
                                     )?;
                                 }
+                                s.phase = Phase::Done;
+                                return Ok(());
+                            }
+                            Err(ResultsError::LineLimitExceeded) => {
+                                fail_bad_gateway_code(
+                                    out,
+                                    s.is_recovery,
+                                    "upstream batch response exceeded gateway line limit",
+                                    "upstream_response_too_large",
+                                )?;
                                 s.phase = Phase::Done;
                                 return Ok(());
                             }
@@ -2548,6 +2576,7 @@ impl BatchPlane {
                     }
                     if !frec.is_error_projection && !frec.usage_settled {
                         if let Some(wref) = frec.work_ref.as_deref() {
+                            let completed_requests = frec.item_count.max(succeeded_count);
                             emit_run_usage(
                                 cx,
                                 out,
@@ -2556,11 +2585,12 @@ impl BatchPlane {
                                     evidence_bytes: &raw_body,
                                     usage: Some(&usage),
                                     cache_write_tokens: 0,
-                                    completed_requests: frec.item_count,
+                                    completed_requests,
                                 },
                             )?;
                             settled_now = true;
                             settled_usage = Some(usage);
+                            settled_completed = completed_requests;
                         }
                     }
                     drop(raw_body);
@@ -2576,6 +2606,15 @@ impl BatchPlane {
             if let Some(mut brec) = s.batch_rec.take() {
                 brec.batch.usage = settled_usage;
                 brec.batch.usage_settled = true;
+                if settled_completed > brec.batch.request_counts.completed {
+                    brec.batch.request_counts.completed = settled_completed;
+                    let floor = brec
+                        .batch
+                        .request_counts
+                        .completed
+                        .saturating_add(brec.batch.request_counts.failed);
+                    brec.batch.request_counts.total = brec.batch.request_counts.total.max(floor);
+                }
                 let rec_json =
                     encode_batch_record(&mut brec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
                 persist_batch_record(out, &brec, &rec_json, ttl, active_batch_ttl)?;
@@ -2584,10 +2623,14 @@ impl BatchPlane {
 
         let update_bytes =
             frec.purpose == "batch_output" && frec.bytes == 0 && !body_bytes.is_empty();
-        if settled_now || update_bytes || s.sync_file_settled {
+        let update_item_count = settled_now && settled_completed > frec.item_count;
+        if settled_now || update_bytes || update_item_count || s.sync_file_settled {
             let mut updated_frec = frec.clone();
             if update_bytes {
                 updated_frec.bytes = body_bytes.len() as u64;
+            }
+            if update_item_count {
+                updated_frec.item_count = settled_completed;
             }
             if settled_now || s.sync_file_settled {
                 updated_frec.usage_settled = true;
@@ -3004,6 +3047,16 @@ impl BatchPlane {
             s.phase = Phase::Done;
             return Ok(());
         }
+        let completed_requests = updated.batch.request_counts.completed.max(succeeded_count);
+        if completed_requests > updated.batch.request_counts.completed {
+            updated.batch.request_counts.completed = completed_requests;
+            let floor = updated
+                .batch
+                .request_counts
+                .completed
+                .saturating_add(updated.batch.request_counts.failed);
+            updated.batch.request_counts.total = updated.batch.request_counts.total.max(floor);
+        }
         updated.batch.usage = Some(usage);
         let settle_wref = (!updated.batch.usage_settled)
             .then(|| updated.batch.work_ref.clone())
@@ -3022,7 +3075,7 @@ impl BatchPlane {
                     evidence_bytes: &raw_body,
                     usage: updated.batch.usage.as_ref(),
                     cache_write_tokens,
-                    completed_requests: updated.batch.request_counts.completed,
+                    completed_requests,
                 },
             )?;
         }
@@ -3467,12 +3520,12 @@ fn gemini_download_path(ver: &str, raw_path: &str) -> Option<String> {
 }
 
 fn should_defer_results_usage(brec: &BatchRecord) -> bool {
-    matches!(
-        Protocol::parse(&brec.protocol),
-        Some(Protocol::Anthropic | Protocol::Gemini)
-    ) && brec.status.is_terminal()
+    let proto = Protocol::parse(&brec.protocol);
+    matches!(proto, Some(Protocol::Anthropic | Protocol::Gemini))
+        && brec.status.is_terminal()
         && !brec.usage_settled
-        && brec.request_counts.completed > 0
+        && (brec.request_counts.completed > 0
+            || (proto == Some(Protocol::Gemini) && brec.output_file_id.is_some()))
         && brec.usage.is_none()
         && brec.results_path.is_some()
 }
@@ -3647,11 +3700,13 @@ fn encode_batch_record(brec: &mut StoredBatchRecord) -> Result<Vec<u8>, RecordEn
         let Some(errs) = brec.batch.errors.as_mut() else {
             return Err(RecordEncodeError::TooLarge);
         };
-        if errs.data.pop().is_none() {
+        if errs.data.is_empty() {
             brec.batch.errors = None;
             bytes = json::to_vec(brec).map_err(|_| RecordEncodeError::Internal)?;
             break;
         }
+        let next_len = errs.data.len() / 2;
+        errs.data.truncate(next_len);
         if errs.data.is_empty() {
             brec.batch.errors = None;
         }
@@ -3836,40 +3891,6 @@ fn register_new_result_files(
         }
     }
     Ok(())
-}
-
-fn sanitize_provider_error(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(1024));
-    let mut i = 0usize;
-    while i < raw.len() {
-        let rest = &raw[i..];
-        let is_arn =
-            rest.starts_with("arn:") && (i == 0 || !raw.as_bytes()[i - 1].is_ascii_alphanumeric());
-        let is_s3 = rest.starts_with("s3://");
-        if is_arn || is_s3 {
-            out.push_str("[redacted]");
-            let mut end = i;
-            while end < raw.len() {
-                let b = raw.as_bytes()[end];
-                if b.is_ascii_whitespace()
-                    || matches!(b, b'"' | b'\'' | b',' | b';' | b']' | b'}' | b')')
-                {
-                    break;
-                }
-                end += 1;
-            }
-            i = end;
-        } else {
-            let ch = rest.chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        if out.len() >= 1024 {
-            break;
-        }
-    }
-    truncate_utf8(&mut out, 1024);
-    out
 }
 
 fn normalize_upstream_error(protocol: Option<Protocol>, raw_body: &[u8]) -> Vec<u8> {
