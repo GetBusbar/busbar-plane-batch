@@ -5,7 +5,7 @@
 //!
 //! Every record stays well below core's `MAX_RECORD_VALUE` (64 KiB) ceiling. Large raw JSONL
 //! payloads for native OpenAI upstreams are forwarded directly without persisting their bytes in
-//! core records; for cross-provider inline-batch upstreams (Anthropic, Gemini), JSONL payloads up
+//! core records; for cross-provider inline-batch upstreams (Anthropic, Bedrock), JSONL payloads up
 //! to `max_inline_stage_chunks * INLINE_CHUNK_BYTES` are chunked across caller-scoped keys.
 
 use std::collections::BTreeMap;
@@ -108,6 +108,12 @@ pub struct FileRecord {
     /// True if this file represents an error JSONL projection derived from a provider results stream.
     #[serde(default)]
     pub is_error_projection: bool,
+    /// Durable work reference copied from the owning batch for deferred token settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_ref: Option<String>,
+    /// True once `RUN_USAGE` has been settled via this result file.
+    #[serde(default)]
+    pub usage_settled: bool,
 }
 
 impl FileRecord {

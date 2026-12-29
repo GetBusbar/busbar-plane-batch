@@ -11,7 +11,9 @@ and verifies:
   2. Negative control: mutated / broken payloads are strictly rejected by the validator.
   3. Loopback HTTP CRUD + error-envelope + optional official OpenAI Python SDK (`openai.OpenAI`
      `client.files` & `client.batches`) contract check against a local stub HTTP server on
-     127.0.0.1.
+     127.0.0.1. (This standalone cdylib plugin repo does not ship a live `busbar` binary; real
+     plugin admission, routing, tenant isolation, and translation behavior are exercised by
+     `plane-batch-plugin/tests/*` and `testing/conformance/cases.toml`.)
 
 Writes:
   - $CONFORMANCE_OUT/verdict.json  (busbar.conformance.verdict/1)
@@ -261,6 +263,7 @@ def _sample_fixtures() -> dict[str, Any]:
             "body": {
                 "id": "chatcmpl-msg_01",
                 "object": "chat.completion",
+                "created": 1767000010,
                 "model": "claude-sonnet-4-20250514",
                 "choices": [
                     {
@@ -273,6 +276,41 @@ def _sample_fixtures() -> dict[str, Any]:
             },
         },
         "error": None,
+    }
+    anthropic_batch = {
+        **batch_obj,
+        "id": "batch_anth_001",
+        "model": "claude-sonnet-4-20250514",
+        "status": "completed",
+        "output_file_id": "file-out-batch_anth_001",
+        "usage": None,
+    }
+    gemini_batch = {
+        **batch_obj,
+        "id": "batch_gem_001",
+        "model": "gemini-2.5-pro",
+        "status": "in_progress",
+        "output_file_id": None,
+        "completed_at": None,
+        "finalizing_at": None,
+        "usage": {
+            "input_tokens": 50,
+            "input_tokens_details": {"cached_tokens": 10},
+            "output_tokens": 28,
+            "output_tokens_details": {"reasoning_tokens": 3},
+            "total_tokens": 78,
+        },
+    }
+    bedrock_batch = {
+        **batch_obj,
+        "id": "batch_bed_001",
+        "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "status": "validating",
+        "output_file_id": None,
+        "in_progress_at": None,
+        "finalizing_at": None,
+        "completed_at": None,
+        "usage": None,
     }
     return {
         "OpenAIFile": file_obj,
@@ -295,6 +333,9 @@ def _sample_fixtures() -> dict[str, Any]:
             "metadata": {"tenant": "acme"},
         },
         "Batch": batch_obj,
+        "BatchAnthropic": anthropic_batch,
+        "BatchGemini": gemini_batch,
+        "BatchBedrock": bedrock_batch,
         "ListBatchesResponse": {
             "object": "list",
             "data": [batch_obj],
@@ -377,6 +418,42 @@ def _start_contract_server(
             path = urllib.parse.urlsplit(self.path).path
             body = self._read_body()
             if path == "/v1/files":
+                ctype = self.headers.get("Content-Type", "")
+                if not ctype.lower().startswith("multipart/form-data") or "boundary=" not in ctype.lower():
+                    self._send_error(
+                        400,
+                        "Expected multipart/form-data Content-Type with boundary",
+                        "file",
+                        "invalid_multipart_upload",
+                    )
+                    return
+                boundary = ""
+                for part in ctype.split(";")[1:]:
+                    k, sep, v = part.strip().partition("=")
+                    if sep and k.strip().lower() == "boundary":
+                        boundary = v.strip().strip('"')
+                        break
+                if not boundary:
+                    self._send_error(
+                        400,
+                        "Missing multipart boundary",
+                        "file",
+                        "invalid_multipart_upload",
+                    )
+                    return
+                delim = f"--{boundary}".encode("ascii", errors="ignore")
+                if (
+                    delim not in body
+                    or b'name="purpose"' not in body
+                    or b'name="file"' not in body
+                ):
+                    self._send_error(
+                        400,
+                        "Multipart upload must include `purpose` and `file` parts",
+                        "file",
+                        "invalid_multipart_upload",
+                    )
+                    return
                 self._send_json(200, fixtures["OpenAIFile"])
             elif path == "/v1/batches/batch_001/cancel":
                 cancelled = dict(fixtures["Batch"])
@@ -413,25 +490,40 @@ def _start_contract_server(
 def run_http_contract_leg(
     defs: dict[str, Any],
     fixtures: dict[str, Any],
-) -> tuple[int, int, list[str], str]:
+) -> tuple[int, int, int, list[str], str]:
     """Run loopback HTTP CRUD + error-envelope checks plus optional openai Python SDK check."""
     server, port = _start_contract_server(defs, fixtures)
     passed = 0
     total = 0
+    skipped = 0
     failures: list[str] = []
     sdk_note = "sdk=not-installed"
     conn: http.client.HTTPConnection | None = None
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         batch_req_bytes = json.dumps(fixtures["CreateBatchRequest"]).encode("utf-8")
+        boundary = "busbar-conformance-b1"
+        multipart_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="purpose"\r\n\r\n'
+            "batch\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="prompts.jsonl"\r\n'
+            "Content-Type: application/jsonl\r\n\r\n"
+            '{"custom_id":"req-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}}\n'
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
         checks: list[tuple[str, str, str, int, bytes | None, dict[str, str], str]] = [
             (
                 "upload_file",
                 "POST",
                 "/v1/files",
                 200,
-                b'{"custom_id":"req-1"}\n',
-                {"Authorization": "Bearer vk-test", "Content-Type": "application/jsonl"},
+                multipart_body,
+                {
+                    "Authorization": "Bearer vk-test",
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                },
                 "OpenAIFile",
             ),
             (
@@ -560,6 +652,8 @@ def run_http_contract_leg(
         try:
             import openai  # type: ignore
         except ImportError:
+            skipped = 1
+            sdk_note = "sdk=skipped"
             print("SKIP: optional `openai` Python SDK package not installed; stdlib HTTP leg passed")
         else:
             total += 1
@@ -589,7 +683,7 @@ def run_http_contract_leg(
             conn.close()
         server.shutdown()
         server.server_close()
-    return passed, total, failures, sdk_note
+    return passed, total, skipped, failures, sdk_note
 
 
 def write_outputs(
@@ -692,9 +786,15 @@ def main() -> int:
     fixtures = _sample_fixtures()
 
     # Leg 1: Positive control against pinned official openai-openapi schemas.
+    fixture_schemas = {
+        "BatchAnthropic": "Batch",
+        "BatchGemini": "Batch",
+        "BatchBedrock": "Batch",
+    }
     pos_failures: list[str] = []
     for name, doc in fixtures.items():
-        errs = validate_schema(doc, defs[name], defs)
+        schema_name = fixture_schemas.get(name, name)
+        errs = validate_schema(doc, defs[schema_name], defs)
         if errs:
             pos_failures.append(f"{name}: {errs}")
     (out_dir / "control.log").write_text(
@@ -763,9 +863,9 @@ def main() -> int:
     print(f"PASS: negative control ({len(negatives)} malformed payloads rejected)")
 
     # Leg 3: Loopback HTTP CRUD + error-envelope + optional official OpenAI SDK contract check.
-    passed, total, failures, sdk_note = run_http_contract_leg(defs, fixtures)
+    passed, total, skipped, failures, sdk_note = run_http_contract_leg(defs, fixtures)
     (out_dir / "http-contract.log").write_text(
-        f"http-contract: {passed}/{total} ({sdk_note})\n"
+        f"http-contract: {passed}/{total} skipped={skipped} ({sdk_note})\n"
         + "\n".join(failures)
         + ("\n" if failures else ""),
         encoding="utf-8",
@@ -786,10 +886,11 @@ def main() -> int:
             passed=passed,
             total=total,
             failed=0,
+            skipped=skipped,
             control_status="pass",
             neg_control_status="graded-red",
         )
-        print(f"PASS: HTTP contract leg ({passed}/{total} checks)")
+        print(f"PASS: HTTP contract leg ({passed}/{total} checks, skipped={skipped})")
         print("CONFORMANCE VERDICT: PASS")
         return 0
 
@@ -804,6 +905,7 @@ def main() -> int:
         passed=passed,
         total=total,
         failed=len(failures),
+        skipped=skipped,
         control_status="pass",
         neg_control_status="graded-red",
     )

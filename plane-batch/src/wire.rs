@@ -12,6 +12,7 @@ use busbar_plugin_sdk::json::{self, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{Limits, PiiMode};
+use crate::translate::is_safe_path_id;
 
 /// Maximum bytes for a `CONVERSATION` projection emitted under `RQ_PROJECT` (core caps at 4 MiB).
 pub const MAX_PROJECTION_BYTES: usize = 4 * 1024 * 1024 - 4096;
@@ -385,19 +386,46 @@ fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     if !media.eq_ignore_ascii_case("multipart/form-data") {
         return None;
     }
+    let mut found = None::<String>;
     for param in parts {
         let trimmed = param.trim();
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
         if k.trim().eq_ignore_ascii_case("boundary") {
-            let unquoted = v.trim().trim_matches('"');
-            if !unquoted.is_empty() && unquoted.len() <= 128 && !unquoted.contains(['\r', '\n']) {
-                return Some(unquoted.to_owned());
+            if found.is_some() {
+                return None;
+            }
+            let raw_v = v.trim();
+            let unquoted = if let Some(after_open) = raw_v.strip_prefix('"') {
+                after_open.strip_suffix('"')?
+            } else {
+                raw_v
+            };
+            if (1..=128).contains(&unquoted.len()) && unquoted.bytes().all(is_rfc2046_boundary_byte)
+            {
+                found = Some(unquoted.to_owned());
+            } else {
+                return None;
             }
         }
     }
-    None
+    found
+}
+
+fn is_rfc2046_boundary_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
+        )
+}
+
+fn is_valid_upload_purpose(purpose: &str) -> bool {
+    matches!(
+        purpose,
+        "assistants" | "batch" | "fine-tune" | "vision" | "user_data" | "evals"
+    )
 }
 
 /// Parse a `multipart/form-data` request body for `POST /v1/files`.
@@ -405,7 +433,8 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
     let boundary = extract_multipart_boundary(content_type)
         .ok_or_else(|| String::from("expected multipart/form-data Content-Type with boundary"))?;
     let delim = format!("--{boundary}");
-    let delim_bytes = delim.as_bytes();
+    let delim_pat = KmpPattern::new(delim.as_bytes())
+        .ok_or_else(|| String::from("multipart boundary exceeds supported length"))?;
 
     let mut filename = None::<String>;
     let mut file_ct = String::from("application/jsonl");
@@ -413,23 +442,14 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
     let mut purpose = None::<String>;
     let mut expires_after_seconds = None::<u64>;
 
-    let mut cursor = find_boundary_line(body, delim_bytes, 0, true)
+    let (_, mut cursor, mut is_closing) = find_boundary_line(body, &delim_pat, 0, true)
         .ok_or_else(|| String::from("multipart boundary not found in request body"))?;
 
-    while cursor < body.len() {
-        cursor += delim_bytes.len();
-        if body.get(cursor..cursor + 2) == Some(b"--") {
-            break;
+    while !is_closing {
+        if cursor >= body.len() {
+            return Err(String::from("unterminated multipart part"));
         }
-        if body.get(cursor..cursor + 2) == Some(b"\r\n") {
-            cursor += 2;
-        } else if body.get(cursor) == Some(&b'\n') {
-            cursor += 1;
-        } else {
-            return Err(String::from("malformed multipart delimiter line"));
-        }
-
-        let part_end = find_boundary_line(body, delim_bytes, cursor, false)
+        let (part_end, after_delim, closing) = find_boundary_line(body, &delim_pat, cursor, false)
             .ok_or_else(|| String::from("unterminated multipart part"))?;
         let mut raw_part = &body[cursor..part_end];
         if let Some(stripped) = raw_part.strip_suffix(b"\r\n") {
@@ -470,6 +490,9 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
 
         match part_name.as_deref() {
             Some("file") => {
+                if file_bytes.is_some() {
+                    return Err(String::from("duplicate `file` form field"));
+                }
                 let fname = match part_filename {
                     Some(f) if !f.trim().is_empty() => {
                         if f.len() > 255 {
@@ -481,7 +504,7 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                 };
                 filename = Some(fname);
                 if let Some(ct) = part_ct {
-                    if ct.is_empty() || ct.contains(['\r', '\n']) {
+                    if ct.is_empty() || ct.bytes().any(|b| b.is_ascii_control()) {
                         return Err(String::from("invalid part Content-Type"));
                     }
                     file_ct = ct;
@@ -489,16 +512,27 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                 file_bytes = Some(data.to_vec());
             }
             Some("purpose") => {
+                if purpose.is_some() {
+                    return Err(String::from("duplicate `purpose` form field"));
+                }
                 let p = std::str::from_utf8(data)
                     .map_err(|_| String::from("purpose field must be UTF-8"))?
                     .trim()
                     .to_owned();
-                if p.is_empty() || p.len() > 64 || p.contains(['\r', '\n']) {
+                if p.is_empty() || p.len() > 64 || p.bytes().any(|b| b.is_ascii_control()) {
                     return Err(String::from("invalid purpose field"));
+                }
+                if !is_valid_upload_purpose(&p) {
+                    return Err(format!("unsupported file purpose `{p}`"));
                 }
                 purpose = Some(p);
             }
             Some("expires_after[seconds]") => {
+                if expires_after_seconds.is_some() {
+                    return Err(String::from(
+                        "duplicate `expires_after[seconds]` form field",
+                    ));
+                }
                 let s = std::str::from_utf8(data)
                     .map_err(|_| String::from("expires_after[seconds] must be UTF-8"))?
                     .trim();
@@ -515,7 +549,8 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
             _ => {}
         }
 
-        cursor = part_end;
+        cursor = after_delim;
+        is_closing = closing;
     }
 
     let purpose = purpose.ok_or_else(|| String::from("missing required form field `purpose`"))?;
@@ -532,51 +567,114 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
     })
 }
 
-/// Re-encode an [`UploadedFile`] back into a valid `multipart/form-data` payload (e.g. after PII redaction).
-#[must_use]
-pub fn encode_multipart_upload(upload: &UploadedFile) -> (String, Vec<u8>) {
-    let b = &upload.boundary;
-    let mut out = Vec::with_capacity(upload.content.len() + 256);
-    out.extend_from_slice(b"--");
-    out.extend_from_slice(b.as_bytes());
-    out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n");
-    out.extend_from_slice(upload.purpose.as_bytes());
-    out.extend_from_slice(b"\r\n--");
-    out.extend_from_slice(b.as_bytes());
-    out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
-    for ch in upload.filename.bytes() {
-        if ch != b'"' && ch != b'\r' && ch != b'\n' {
-            out.push(ch);
+fn push_sanitized_header_value(out: &mut Vec<u8>, s: &str) {
+    for b in s.bytes() {
+        if !matches!(b, b'"' | b'\\' | b'\r' | b'\n') && !b.is_ascii_control() {
+            out.push(b);
         }
     }
-    out.extend_from_slice(b"\"\r\nContent-Type: ");
-    out.extend_from_slice(upload.content_type.as_bytes());
-    out.extend_from_slice(b"\r\n\r\n");
-    out.extend_from_slice(&upload.content);
+}
+
+fn choose_fresh_boundary(upload: &UploadedFile, seed_hex: &str) -> String {
+    let mut base = String::from("busbar-mp-");
+    for ch in seed_hex
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+    {
+        base.push(ch);
+    }
+    if base.len() == "busbar-mp-".len() {
+        base.push('0');
+    }
+
+    let mut suffix = 0u64;
+    loop {
+        let cand = if suffix == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{suffix}")
+        };
+        let delim = format!("--{cand}");
+        let collision = KmpPattern::new(delim.as_bytes()).is_some_and(|pat| {
+            pat.find(&upload.content).is_some()
+                || pat.find(upload.filename.as_bytes()).is_some()
+                || pat.find(upload.purpose.as_bytes()).is_some()
+                || pat.find(upload.content_type.as_bytes()).is_some()
+        });
+        if !collision {
+            return cand;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+/// Build fresh, collision-free `multipart/form-data` `(content_type, prefix, suffix)` framing
+/// around `upload.content` without copying the payload body.
+#[must_use]
+pub fn encode_multipart_framing(
+    upload: &UploadedFile,
+    seed_hex: &str,
+) -> (String, Vec<u8>, Vec<u8>) {
+    let b = choose_fresh_boundary(upload, seed_hex);
+    let mut prefix = Vec::with_capacity(
+        b.len() * 2
+            + upload.purpose.len()
+            + upload.filename.len()
+            + upload.content_type.len()
+            + 192,
+    );
+    prefix.extend_from_slice(b"--");
+    prefix.extend_from_slice(b.as_bytes());
+    prefix.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n");
+    prefix.extend_from_slice(upload.purpose.as_bytes());
+    prefix.extend_from_slice(b"\r\n--");
+    prefix.extend_from_slice(b.as_bytes());
+    prefix.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
+    push_sanitized_header_value(&mut prefix, &upload.filename);
+    prefix.extend_from_slice(b"\"\r\nContent-Type: ");
+    push_sanitized_header_value(&mut prefix, &upload.content_type);
+    prefix.extend_from_slice(b"\r\n\r\n");
+
+    let mut suffix = Vec::with_capacity(b.len() * 3 + 224);
     if let Some(secs) = upload.expires_after_seconds {
-        out.extend_from_slice(b"\r\n--");
-        out.extend_from_slice(b.as_bytes());
-        out.extend_from_slice(
+        suffix.extend_from_slice(b"\r\n--");
+        suffix.extend_from_slice(b.as_bytes());
+        suffix.extend_from_slice(
             b"\r\nContent-Disposition: form-data; name=\"expires_after[anchor]\"\r\n\r\ncreated_at",
         );
-        out.extend_from_slice(b"\r\n--");
-        out.extend_from_slice(b.as_bytes());
-        out.extend_from_slice(
+        suffix.extend_from_slice(b"\r\n--");
+        suffix.extend_from_slice(b.as_bytes());
+        suffix.extend_from_slice(
             b"\r\nContent-Disposition: form-data; name=\"expires_after[seconds]\"\r\n\r\n",
         );
-        out.extend_from_slice(secs.to_string().as_bytes());
+        suffix.extend_from_slice(secs.to_string().as_bytes());
     }
-    out.extend_from_slice(b"\r\n--");
-    out.extend_from_slice(b.as_bytes());
-    out.extend_from_slice(b"--\r\n");
-    (format!("multipart/form-data; boundary={b}"), out)
+    suffix.extend_from_slice(b"\r\n--");
+    suffix.extend_from_slice(b.as_bytes());
+    suffix.extend_from_slice(b"--\r\n");
+    (format!("multipart/form-data; boundary={b}"), prefix, suffix)
+}
+
+/// Re-encode an [`UploadedFile`] back into a valid `multipart/form-data` payload with a fresh
+/// collision-free boundary.
+#[must_use]
+pub fn encode_multipart_upload(upload: &UploadedFile) -> (String, Vec<u8>) {
+    let (ct, prefix, suffix) = encode_multipart_framing(upload, "0");
+    let mut out = Vec::with_capacity(prefix.len() + upload.content.len() + suffix.len());
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(&upload.content);
+    out.extend_from_slice(&suffix);
+    (ct, out)
 }
 
 /// Summary extracted by validating and screening a `purpose=batch` JSONL file.
 #[derive(Clone, Debug)]
 pub struct BatchJsonlAnalysis {
-    /// Parsed JSONL items in line order.
+    /// Parsed JSONL items in line order (populated only when `retain_items` is `true`).
     pub items: Vec<BatchInputLine>,
+    /// Total number of non-empty JSONL items validated.
+    pub item_count: u64,
     /// Primary model referenced in item bodies.
     pub primary_model: Option<String>,
     /// Common endpoint path (`url`) across items.
@@ -591,8 +689,19 @@ pub struct BatchJsonlAnalysis {
     pub screened_bytes: Option<Vec<u8>>,
 }
 
-/// Validate, analyze, and optionally PII-screen a `purpose=batch` JSONL payload.
+/// Validate, analyze, and optionally PII-screen a `purpose=batch` JSONL payload, retaining all
+/// parsed items in memory.
 pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnalysis, String> {
+    analyze_batch_jsonl_opts(raw, limits, true)
+}
+
+/// Validate, analyze, and optionally PII-screen a `purpose=batch` JSONL payload, retaining parsed
+/// DOM items only when `retain_items` is `true`.
+pub fn analyze_batch_jsonl_opts(
+    raw: &[u8],
+    limits: &Limits,
+    retain_items: bool,
+) -> Result<BatchJsonlAnalysis, String> {
     if raw.len() > limits.max_file_bytes {
         return Err(format!(
             "batch input file exceeds max_file_bytes ({} > {})",
@@ -604,21 +713,28 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
         .map_err(|_| String::from("batch input file must be valid UTF-8 JSONL"))?;
 
     let mut items = Vec::new();
+    let mut item_count = 0u64;
     let mut seen_ids = BTreeSet::new();
     let mut primary_model = None::<String>;
     let mut common_endpoint = None::<String>;
     let mut estimated_input_tokens = 0u64;
     let mut estimated_output_tokens = 0u64;
     let mut pii_findings = 0u32;
-    let mut any_redacted = false;
+    let mut redacted_buf = None::<Vec<u8>>;
+    let mut byte_offset = 0usize;
 
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
+    for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
+        let line_start = byte_offset;
+        byte_offset += raw_line.len();
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() {
+            if let Some(buf) = redacted_buf.as_mut() {
+                buf.extend_from_slice(raw_line.as_bytes());
+            }
             continue;
         }
         let line_no = idx + 1;
-        if items.len() >= limits.max_requests_per_batch {
+        if item_count >= limits.max_requests_per_batch as u64 {
             return Err(format!(
                 "batch file exceeds max_requests_per_batch ({})",
                 limits.max_requests_per_batch
@@ -665,13 +781,21 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
         if !parsed.body.is_object() {
             return Err(format!("line {line_no}: `body` must be a JSON object"));
         }
-        if let Some(m) = parsed.body.get("model").and_then(Value::as_str) {
-            if m.len() > 256 {
-                return Err(format!("line {line_no}: `model` exceeds 256 bytes"));
+        let Some(model) = parsed.body.get("model").and_then(Value::as_str) else {
+            return Err(format!("line {line_no}: `body.model` must be a string"));
+        };
+        let model_seg = model.strip_prefix("models/").unwrap_or(model);
+        if model.is_empty() || model.len() > 256 || !is_safe_path_id(model_seg) {
+            return Err(format!("line {line_no}: invalid `body.model` identifier"));
+        }
+        match &primary_model {
+            None => primary_model = Some(model.to_owned()),
+            Some(pm) if pm != model => {
+                return Err(format!(
+                    "line {line_no}: mixed batch models (`{pm}` vs `{model}`)"
+                ));
             }
-            if primary_model.is_none() && !m.is_empty() {
-                primary_model = Some(m.to_owned());
-            }
+            Some(_) => {}
         }
 
         let found = match limits.pii_screening_mode {
@@ -689,7 +813,17 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
             PiiMode::Redact => {
                 let n = redact_body_pii(&mut parsed.body);
                 if n > 0 {
-                    any_redacted = true;
+                    let buf = redacted_buf.get_or_insert_with(|| {
+                        let mut b = Vec::with_capacity(raw.len());
+                        b.extend_from_slice(&raw[..line_start]);
+                        b
+                    });
+                    let encoded = json::to_vec(&parsed)
+                        .map_err(|_| String::from("failed to serialize redacted batch item"))?;
+                    buf.extend_from_slice(&encoded);
+                    buf.push(b'\n');
+                } else if let Some(buf) = redacted_buf.as_mut() {
+                    buf.extend_from_slice(raw_line.as_bytes());
                 }
                 n
             }
@@ -727,10 +861,13 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
         estimated_input_tokens = estimated_input_tokens.saturating_add(in_est);
         estimated_output_tokens = estimated_output_tokens.saturating_add(out_est);
 
-        items.push(parsed);
+        item_count = item_count.saturating_add(1);
+        if retain_items {
+            items.push(parsed);
+        }
     }
 
-    if items.is_empty() {
+    if item_count == 0 {
         return Err(String::from("batch JSONL file contains zero requests"));
     }
 
@@ -744,14 +881,7 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
         }
     }
 
-    let screened_bytes = if any_redacted {
-        let mut buf = Vec::with_capacity(raw.len());
-        for item in &items {
-            let encoded = json::to_vec(item)
-                .map_err(|_| String::from("failed to serialize redacted batch item"))?;
-            buf.extend_from_slice(&encoded);
-            buf.push(b'\n');
-        }
+    if let Some(buf) = redacted_buf.as_ref() {
         if buf.len() > limits.max_file_bytes {
             return Err(format!(
                 "redacted batch input file exceeds max_file_bytes ({} > {})",
@@ -759,20 +889,148 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
                 limits.max_file_bytes
             ));
         }
-        Some(buf)
-    } else {
-        None
-    };
+    }
 
     Ok(BatchJsonlAnalysis {
         items,
+        item_count,
         primary_model,
         endpoint: common_endpoint,
         estimated_input_tokens,
         estimated_output_tokens,
         pii_findings,
-        screened_bytes,
+        screened_bytes: redacted_buf,
     })
+}
+
+fn json_escaped_str_len(s: &str) -> usize {
+    let mut len = 0usize;
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn has_tool_call_fields(obj: &json::Map) -> bool {
+    obj.get("tool_calls").is_some_and(|v| !v.is_null())
+        || obj.get("function_call").is_some_and(|v| !v.is_null())
+}
+
+fn walk_item_projection_slots(
+    item: &BatchInputLine,
+    emit: &mut impl FnMut(&str, String) -> bool,
+) -> (bool, bool) {
+    let mut complete = true;
+    let mut exhausted = false;
+
+    if let Some(inst) = item.body.get("instructions") {
+        if let Some(s) = inst.as_str() {
+            if !emit("system", s.to_owned()) {
+                return (false, true);
+            }
+        } else if !inst.is_null() {
+            complete = false;
+        }
+    }
+
+    if let Some(msgs) = item.body.get("messages") {
+        if let Some(arr) = msgs.as_array() {
+            for m in arr {
+                if let Some(obj) = m.as_object() {
+                    if has_tool_call_fields(obj) {
+                        complete = false;
+                    }
+                    let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                    let (content, ok) = extract_message_text_checked(obj.get("content"));
+                    if !ok {
+                        complete = false;
+                    }
+                    if !emit(role, content) {
+                        exhausted = true;
+                        break;
+                    }
+                } else {
+                    complete = false;
+                }
+            }
+            if exhausted {
+                return (false, true);
+            }
+        } else if !msgs.is_null() {
+            complete = false;
+        }
+    }
+
+    if let Some(input) = item.body.get("input") {
+        if let Some(s) = input.as_str() {
+            if !emit("user", s.to_owned()) {
+                return (false, true);
+            }
+        } else if let Some(arr) = input.as_array() {
+            for el in arr {
+                if let Some(s) = el.as_str() {
+                    if !emit("user", s.to_owned()) {
+                        exhausted = true;
+                        break;
+                    }
+                } else if let Some(obj) = el.as_object() {
+                    if has_tool_call_fields(obj) {
+                        complete = false;
+                    }
+                    if obj.contains_key("content") {
+                        let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let (content, ok) = extract_message_text_checked(obj.get("content"));
+                        if !ok {
+                            complete = false;
+                        }
+                        if !emit(role, content) {
+                            exhausted = true;
+                            break;
+                        }
+                    } else {
+                        complete = false;
+                    }
+                } else {
+                    complete = false;
+                }
+            }
+            if exhausted {
+                return (false, true);
+            }
+        } else if !input.is_null() {
+            complete = false;
+        }
+    }
+
+    if let Some(prompt) = item.body.get("prompt") {
+        if let Some(s) = prompt.as_str() {
+            if !emit("user", s.to_owned()) {
+                return (false, true);
+            }
+        } else if let Some(arr) = prompt.as_array() {
+            for el in arr {
+                if let Some(s) = el.as_str() {
+                    if !emit("user", s.to_owned()) {
+                        exhausted = true;
+                        break;
+                    }
+                } else {
+                    complete = false;
+                }
+            }
+            if exhausted {
+                return (false, true);
+            }
+        } else if !prompt.is_null() {
+            complete = false;
+        }
+    }
+
+    (complete, false)
 }
 
 /// Build the `CONVERSATION` JSON document for `RQ_PROJECT` guardrail/PII hooks, capped at
@@ -789,158 +1047,66 @@ pub fn build_conversation_projection(items: &[BatchInputLine]) -> (Vec<u8>, bool
         messages: Vec<ProjMsg>,
     }
 
-    struct ProjBuilder {
-        msgs: Vec<ProjMsg>,
-        approx_bytes: usize,
-        complete: bool,
-        budget_exhausted: bool,
-    }
-
-    impl ProjBuilder {
-        fn push(&mut self, role: String, content: String) -> bool {
-            let add = role.len() + content.len() + 32;
-            if self.approx_bytes + add > MAX_PROJECTION_BYTES {
-                self.complete = false;
-                self.budget_exhausted = true;
-                return false;
-            }
-            self.approx_bytes += add;
-            self.msgs.push(ProjMsg { role, content });
-            true
-        }
-    }
-
-    let mut proj = ProjBuilder {
-        msgs: Vec::new(),
-        approx_bytes: 32,
-        complete: true,
-        budget_exhausted: false,
-    };
+    let mut msgs = Vec::new();
+    let mut approx_bytes = 16usize;
+    let mut complete = true;
 
     for item in items {
-        if let Some(inst) = item.body.get("instructions").and_then(Value::as_str) {
-            if !proj.push(String::from("system"), inst.to_owned()) {
-                break;
+        let (item_complete, exhausted) = walk_item_projection_slots(item, &mut |role, content| {
+            let add = 25usize
+                .saturating_add(json_escaped_str_len(role))
+                .saturating_add(json_escaped_str_len(&content));
+            if approx_bytes.saturating_add(add) > MAX_PROJECTION_BYTES {
+                return false;
             }
+            approx_bytes = approx_bytes.saturating_add(add);
+            msgs.push(ProjMsg {
+                role: role.to_owned(),
+                content,
+            });
+            true
+        });
+        if !item_complete {
+            complete = false;
         }
-
-        if let Some(arr) = item.body.get("messages").and_then(Value::as_array) {
-            for m in arr {
-                let role = m
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("user")
-                    .to_owned();
-                let content = extract_message_text(m.get("content"));
-                if !proj.push(role, content) {
-                    break;
-                }
-            }
-        } else if let Some(input) = item.body.get("input") {
-            if let Some(s) = input.as_str() {
-                if !proj.push(String::from("user"), s.to_owned()) {
-                    break;
-                }
-            } else if let Some(arr) = input.as_array() {
-                for el in arr {
-                    if let Some(s) = el.as_str() {
-                        if !proj.push(String::from("user"), s.to_owned()) {
-                            break;
-                        }
-                    } else if let Some(obj) = el.as_object() {
-                        if obj.contains_key("content") {
-                            let role = obj
-                                .get("role")
-                                .and_then(Value::as_str)
-                                .unwrap_or("user")
-                                .to_owned();
-                            let content = extract_message_text(obj.get("content"));
-                            if !proj.push(role, content) {
-                                break;
-                            }
-                        } else {
-                            proj.complete = false;
-                        }
-                    } else {
-                        proj.complete = false;
-                    }
-                }
-            } else {
-                proj.complete = false;
-            }
-        } else if let Some(prompt) = item.body.get("prompt") {
-            if let Some(s) = prompt.as_str() {
-                if !proj.push(String::from("user"), s.to_owned()) {
-                    break;
-                }
-            } else if let Some(arr) = prompt.as_array() {
-                for el in arr {
-                    if let Some(s) = el.as_str() {
-                        if !proj.push(String::from("user"), s.to_owned()) {
-                            break;
-                        }
-                    } else {
-                        proj.complete = false;
-                    }
-                }
-            } else {
-                proj.complete = false;
-            }
-        }
-
-        if proj.budget_exhausted {
+        if exhausted {
+            complete = false;
             break;
         }
     }
 
-    let doc = ProjDoc {
-        messages: proj.msgs,
-    };
+    let doc = ProjDoc { messages: msgs };
     let bytes = json::to_vec(&doc).unwrap_or_else(|_| br#"{"messages":[]}"#.to_vec());
     if bytes.len() > MAX_PROJECTION_BYTES {
         return (br#"{"messages":[]}"#.to_vec(), false);
     }
-    (bytes, proj.complete)
+    (bytes, complete)
 }
 
-fn count_item_slots(item: &BatchInputLine) -> usize {
-    let mut slots = 0usize;
-    if item
-        .body
-        .get("instructions")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        slots += 1;
-    }
-    if let Some(arr) = item.body.get("messages").and_then(Value::as_array) {
-        slots += arr.len();
-    } else if let Some(input) = item.body.get("input") {
-        if input.is_string() {
-            slots += 1;
-        } else if let Some(arr) = input.as_array() {
-            for el in arr {
-                if el.is_string()
-                    || el
-                        .as_object()
-                        .is_some_and(|obj| obj.contains_key("content"))
-                {
-                    slots += 1;
-                }
+fn projected_slot_count(items: &[BatchInputLine]) -> (usize, bool) {
+    let mut count = 0usize;
+    let mut approx_bytes = 16usize;
+    let mut truncated = false;
+
+    for item in items {
+        let (_, exhausted) = walk_item_projection_slots(item, &mut |role, content| {
+            let add = 25usize
+                .saturating_add(json_escaped_str_len(role))
+                .saturating_add(json_escaped_str_len(&content));
+            if approx_bytes.saturating_add(add) > MAX_PROJECTION_BYTES {
+                return false;
             }
-        }
-    } else if let Some(prompt) = item.body.get("prompt") {
-        if prompt.is_string() {
-            slots += 1;
-        } else if let Some(arr) = prompt.as_array() {
-            for el in arr {
-                if el.is_string() {
-                    slots += 1;
-                }
-            }
+            approx_bytes = approx_bytes.saturating_add(add);
+            count += 1;
+            true
+        });
+        if exhausted {
+            truncated = true;
+            break;
         }
     }
-    slots
+
+    (count, truncated)
 }
 
 fn apply_text_to_content_field(val: &mut Value, key: &str, new_text: &str) {
@@ -956,6 +1122,14 @@ fn apply_text_to_content_field(val: &mut Value, key: &str, new_text: &str) {
         }
     }
     obj.insert(String::from(key), Value::String(new_text.to_owned()));
+}
+
+fn apply_string_slot(val: &mut Value, new_text: Option<&str>) {
+    if let Some(text) = new_text {
+        if val.as_str() != Some(text) {
+            *val = Value::String(text.to_owned());
+        }
+    }
 }
 
 /// Apply a hook's `REWRITE` conversation JSON (`{"messages":[{"role":...,"content":...}]}`) back
@@ -975,7 +1149,7 @@ pub fn apply_conversation_rewrite(
 
     let doc: RewriteDoc =
         json::parse(rewrite_json).map_err(|_| String::from("invalid rewrite conversation JSON"))?;
-    let expected_slots: usize = items.iter().map(count_item_slots).sum();
+    let (expected_slots, _truncated) = projected_slot_count(items);
     if doc.messages.len() != expected_slots {
         return Err(format!(
             "rewrite message count mismatch: expected {expected_slots}, got {}",
@@ -984,76 +1158,75 @@ pub fn apply_conversation_rewrite(
     }
 
     let mut cursor = 0usize;
-    for item in items.iter_mut() {
+    'items: for item in items.iter_mut() {
         let Some(body_obj) = item.body.as_object_mut() else {
             continue;
         };
         if let Some(inst_val) = body_obj.get_mut("instructions") {
             if inst_val.is_string() {
-                let rw = &doc.messages[cursor];
+                let Some(rw) = doc.messages.get(cursor) else {
+                    break 'items;
+                };
                 cursor += 1;
-                if let Some(text) = &rw.content {
-                    if inst_val.as_str() != Some(text.as_str()) {
-                        *inst_val = Value::String(text.clone());
-                    }
-                }
+                apply_string_slot(inst_val, rw.content.as_deref());
             }
         }
         if let Some(msgs_arr) = body_obj.get_mut("messages").and_then(Value::as_array_mut) {
             for m in msgs_arr.iter_mut() {
-                let rw = &doc.messages[cursor];
+                if !m.is_object() {
+                    continue;
+                }
+                let Some(rw) = doc.messages.get(cursor) else {
+                    break 'items;
+                };
                 cursor += 1;
-                if let Some(text) = &rw.content {
+                if let Some(text) = rw.content.as_deref() {
                     apply_text_to_content_field(m, "content", text);
                 }
             }
-        } else if let Some(input_val) = body_obj.get_mut("input") {
+        }
+        if let Some(input_val) = body_obj.get_mut("input") {
             if input_val.is_string() {
-                let rw = &doc.messages[cursor];
+                let Some(rw) = doc.messages.get(cursor) else {
+                    break 'items;
+                };
                 cursor += 1;
-                if let Some(text) = &rw.content {
-                    if input_val.as_str() != Some(text.as_str()) {
-                        *input_val = Value::String(text.clone());
-                    }
-                }
+                apply_string_slot(input_val, rw.content.as_deref());
             } else if let Some(arr) = input_val.as_array_mut() {
                 for el in arr.iter_mut() {
                     if el.is_string() {
-                        let rw = &doc.messages[cursor];
+                        let Some(rw) = doc.messages.get(cursor) else {
+                            break 'items;
+                        };
                         cursor += 1;
-                        if let Some(text) = &rw.content {
-                            if el.as_str() != Some(text.as_str()) {
-                                *el = Value::String(text.clone());
-                            }
-                        }
+                        apply_string_slot(el, rw.content.as_deref());
                     } else if el.as_object().is_some_and(|o| o.contains_key("content")) {
-                        let rw = &doc.messages[cursor];
+                        let Some(rw) = doc.messages.get(cursor) else {
+                            break 'items;
+                        };
                         cursor += 1;
-                        if let Some(text) = &rw.content {
+                        if let Some(text) = rw.content.as_deref() {
                             apply_text_to_content_field(el, "content", text);
                         }
                     }
                 }
             }
-        } else if let Some(prompt_val) = body_obj.get_mut("prompt") {
+        }
+        if let Some(prompt_val) = body_obj.get_mut("prompt") {
             if prompt_val.is_string() {
-                let rw = &doc.messages[cursor];
+                let Some(rw) = doc.messages.get(cursor) else {
+                    break 'items;
+                };
                 cursor += 1;
-                if let Some(text) = &rw.content {
-                    if prompt_val.as_str() != Some(text.as_str()) {
-                        *prompt_val = Value::String(text.clone());
-                    }
-                }
+                apply_string_slot(prompt_val, rw.content.as_deref());
             } else if let Some(arr) = prompt_val.as_array_mut() {
                 for el in arr.iter_mut() {
                     if el.is_string() {
-                        let rw = &doc.messages[cursor];
+                        let Some(rw) = doc.messages.get(cursor) else {
+                            break 'items;
+                        };
                         cursor += 1;
-                        if let Some(text) = &rw.content {
-                            if el.as_str() != Some(text.as_str()) {
-                                *el = Value::String(text.clone());
-                            }
-                        }
+                        apply_string_slot(el, rw.content.as_deref());
                     }
                 }
             }
@@ -1073,30 +1246,110 @@ pub fn apply_conversation_rewrite(
 /// Extract plain text from a message content field (string or content-part array).
 #[must_use]
 pub fn extract_message_text(val: Option<&Value>) -> String {
+    extract_message_text_checked(val).0
+}
+
+fn extract_message_text_checked(val: Option<&Value>) -> (String, bool) {
     let Some(v) = val else {
-        return String::new();
+        return (String::new(), true);
     };
+    if v.is_null() {
+        return (String::new(), true);
+    }
     if let Some(s) = v.as_str() {
-        return s.to_owned();
+        return (s.to_owned(), true);
     }
     if let Some(arr) = v.as_array() {
         let mut out = String::new();
+        let mut all_text = true;
         for part in arr {
             if let Some(s) = part.as_str() {
                 if !out.is_empty() {
                     out.push('\n');
                 }
                 out.push_str(s);
-            } else if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
-                if !out.is_empty() {
-                    out.push('\n');
+            } else if let Some(obj) = part.as_object() {
+                let ptype = obj.get("type").and_then(Value::as_str);
+                let is_text_type =
+                    matches!(ptype, None | Some("text" | "input_text" | "output_text"));
+                if is_text_type {
+                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(t);
+                    } else {
+                        all_text = false;
+                    }
+                } else {
+                    all_text = false;
                 }
-                out.push_str(t);
+            } else {
+                all_text = false;
             }
         }
-        return out;
+        return (out, all_text);
     }
-    String::new()
+    (String::new(), false)
+}
+
+/// Screen `CreateBatchRequest.metadata` keys and values under `mode`.
+pub(crate) fn screen_metadata_pii(
+    meta: &mut BTreeMap<String, String>,
+    mode: PiiMode,
+) -> Result<u32, String> {
+    match mode {
+        PiiMode::Off => Ok(0),
+        PiiMode::Audit => Ok(meta.iter().fold(0u32, |acc, (k, v)| {
+            acc.saturating_add(count_pii_findings(k))
+                .saturating_add(count_pii_findings(v))
+        })),
+        PiiMode::Block => {
+            let n = meta.iter().fold(0u32, |acc, (k, v)| {
+                acc.saturating_add(count_pii_findings(k))
+                    .saturating_add(count_pii_findings(v))
+            });
+            if n > 0 {
+                return Err(format!(
+                    "PII screening blocked batch metadata ({n} finding(s))"
+                ));
+            }
+            Ok(0)
+        }
+        PiiMode::Redact => {
+            let any_key_pii = meta.keys().any(|k| count_pii_findings(k) > 0);
+            if !any_key_pii {
+                let mut total = 0u32;
+                for v in meta.values_mut() {
+                    if count_pii_findings(v) > 0 {
+                        let (redacted, n) = redact_pii_text(v);
+                        if n > 0 {
+                            *v = redacted;
+                            total = total.saturating_add(n);
+                        }
+                    }
+                }
+                return Ok(total);
+            }
+            let old = std::mem::take(meta);
+            let mut total = 0u32;
+            for (k, v) in old {
+                let (new_k, kn) = if count_pii_findings(&k) > 0 {
+                    redact_pii_text(&k)
+                } else {
+                    (k, 0)
+                };
+                let (new_v, vn) = if count_pii_findings(&v) > 0 {
+                    redact_pii_text(&v)
+                } else {
+                    (v, 0)
+                };
+                total = total.saturating_add(kn).saturating_add(vn);
+                meta.insert(new_k, new_v);
+            }
+            Ok(total)
+        }
+    }
 }
 
 fn count_body_pii(body: &Value) -> u32 {
@@ -1105,9 +1358,10 @@ fn count_body_pii(body: &Value) -> u32 {
     };
     let mut total = 0u32;
     for (k, v) in obj {
-        if k == "model" {
+        if k == "model" && v.is_string() {
             continue;
         }
+        total = total.saturating_add(count_pii_findings(k));
         total = total.saturating_add(count_value_pii(v));
     }
     total
@@ -1119,9 +1373,10 @@ fn count_value_pii(val: &Value) -> u32 {
         Value::Array(arr) => arr
             .iter()
             .fold(0u32, |acc, v| acc.saturating_add(count_value_pii(v))),
-        Value::Object(obj) => obj
-            .values()
-            .fold(0u32, |acc, v| acc.saturating_add(count_value_pii(v))),
+        Value::Object(obj) => obj.iter().fold(0u32, |acc, (k, v)| {
+            acc.saturating_add(count_pii_findings(k))
+                .saturating_add(count_value_pii(v))
+        }),
         _ => 0,
     }
 }
@@ -1130,12 +1385,38 @@ fn redact_body_pii(body: &mut Value) -> u32 {
     let Some(obj) = body.as_object_mut() else {
         return 0;
     };
+    redact_object_pii(obj, true)
+}
+
+fn redact_object_pii(obj: &mut json::Map, skip_model_str: bool) -> u32 {
+    let any_key_pii = obj.iter().any(|(k, v)| {
+        !(skip_model_str && k == "model" && v.is_string()) && count_pii_findings(k) > 0
+    });
+    if !any_key_pii {
+        let mut total = 0u32;
+        for (k, v) in obj.iter_mut() {
+            if skip_model_str && k == "model" && v.is_string() {
+                continue;
+            }
+            total = total.saturating_add(redact_value_pii(v));
+        }
+        return total;
+    }
+    let old = std::mem::take(obj);
     let mut total = 0u32;
-    for (k, v) in obj.iter_mut() {
-        if k == "model" {
+    for (k, mut v) in old {
+        if skip_model_str && k == "model" && v.is_string() {
+            obj.insert(k, v);
             continue;
         }
-        total = total.saturating_add(redact_value_pii(v));
+        let (new_k, kn) = if count_pii_findings(&k) > 0 {
+            redact_pii_text(&k)
+        } else {
+            (k, 0)
+        };
+        total = total.saturating_add(kn);
+        total = total.saturating_add(redact_value_pii(&mut v));
+        obj.insert(new_k, v);
     }
     total
 }
@@ -1155,9 +1436,7 @@ fn redact_value_pii(val: &mut Value) -> u32 {
         Value::Array(arr) => arr
             .iter_mut()
             .fold(0u32, |acc, v| acc.saturating_add(redact_value_pii(v))),
-        Value::Object(obj) => obj
-            .values_mut()
-            .fold(0u32, |acc, v| acc.saturating_add(redact_value_pii(v))),
+        Value::Object(obj) => redact_object_pii(obj, false),
         _ => 0,
     }
 }
@@ -1432,83 +1711,116 @@ pub fn parse_rfc3339_to_unix(s: &str) -> Option<u64> {
     u64::try_from(utc_secs).ok()
 }
 
-fn find_boundary_line(body: &[u8], delim: &[u8], from: usize, is_first: bool) -> Option<usize> {
+struct KmpPattern<'a> {
+    needle: &'a [u8],
+    lps: [u16; 132],
+}
+
+impl<'a> KmpPattern<'a> {
+    fn new(needle: &'a [u8]) -> Option<Self> {
+        if needle.is_empty() || needle.len() > 132 {
+            return None;
+        }
+        let mut lps = [0u16; 132];
+        let mut len = 0usize;
+        let mut i = 1usize;
+        while i < needle.len() {
+            if needle[i] == needle[len] {
+                len += 1;
+                lps[i] = len as u16;
+                i += 1;
+            } else if len != 0 {
+                len = usize::from(lps[len - 1]);
+            } else {
+                lps[i] = 0;
+                i += 1;
+            }
+        }
+        Some(Self { needle, lps })
+    }
+
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
+        if self.needle.len() > haystack.len() {
+            return None;
+        }
+        if self.needle.len() == 1 {
+            let b = self.needle[0];
+            return haystack.iter().position(|&x| x == b);
+        }
+        let mut hi = 0usize;
+        let mut ni = 0usize;
+        while hi < haystack.len() {
+            if haystack[hi] == self.needle[ni] {
+                hi += 1;
+                ni += 1;
+                if ni == self.needle.len() {
+                    return Some(hi - ni);
+                }
+            } else if ni != 0 {
+                ni = usize::from(self.lps[ni - 1]);
+            } else {
+                hi += 1;
+            }
+        }
+        None
+    }
+}
+
+fn find_boundary_line(
+    body: &[u8],
+    pattern: &KmpPattern<'_>,
+    from: usize,
+    is_first: bool,
+) -> Option<(usize, usize, bool)> {
     let mut pos = from;
     while pos < body.len() {
-        let rel = find_subslice(&body[pos..], delim)?;
+        let rel = pattern.find(&body[pos..])?;
         let cand = pos + rel;
         let preceded_ok = if cand == 0 {
             is_first
         } else {
             body[cand - 1] == b'\n'
         };
-        let after = cand + delim.len();
-        let followed_ok = body.get(after..after + 2) == Some(b"\r\n")
-            || body.get(after) == Some(&b'\n')
-            || body.get(after..after + 2) == Some(b"--");
-        if preceded_ok && followed_ok {
-            return Some(cand);
+        if preceded_ok {
+            let mut after = cand + pattern.needle.len();
+            let is_closing = body.get(after..after + 2) == Some(b"--");
+            if is_closing {
+                after += 2;
+            }
+            while body.get(after).is_some_and(|&b| b == b' ' || b == b'\t') {
+                after += 1;
+            }
+            if body.get(after..after + 2) == Some(b"\r\n") {
+                return Some((cand, after + 2, is_closing));
+            }
+            if body.get(after) == Some(&b'\n') {
+                return Some((cand, after + 1, is_closing));
+            }
+            if is_closing && after == body.len() {
+                return Some((cand, after, true));
+            }
         }
         pos = cand + 1;
     }
     None
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    if needle.len() == 1 {
-        let b = needle[0];
-        return haystack.iter().position(|&x| x == b);
-    }
-    let mut lps = vec![0usize; needle.len()];
-    let mut len = 0usize;
-    let mut i = 1usize;
-    while i < needle.len() {
-        if needle[i] == needle[len] {
-            len += 1;
-            lps[i] = len;
-            i += 1;
-        } else if len != 0 {
-            len = lps[len - 1];
-        } else {
-            lps[i] = 0;
-            i += 1;
+fn split_headers_body(part: &[u8]) -> Option<(&[u8], &[u8])> {
+    let limit = part.len().min(64 * 1024);
+    let head = &part[..limit];
+    let mut i = 0usize;
+    while i + 1 < head.len() {
+        if head[i] == b'\n' && head[i + 1] == b'\n' {
+            return Some((&part[..i], &part[i + 2..]));
         }
-    }
-    let mut hi = 0usize;
-    let mut ni = 0usize;
-    while hi < haystack.len() {
-        if haystack[hi] == needle[ni] {
-            hi += 1;
-            ni += 1;
-            if ni == needle.len() {
-                return Some(hi - ni);
+        if head[i] == b'\r' && head[i + 1] == b'\n' {
+            if i + 3 < head.len() && head[i + 2] == b'\r' && head[i + 3] == b'\n' {
+                return Some((&part[..i], &part[i + 4..]));
             }
-        } else if ni != 0 {
-            ni = lps[ni - 1];
-        } else {
-            hi += 1;
+            i += 2;
+            continue;
         }
+        i += 1;
     }
     None
-}
-
-fn split_headers_body(part: &[u8]) -> Option<(&[u8], &[u8])> {
-    let crlf = find_subslice(part, b"\r\n\r\n").map(|p| (p, 4usize));
-    let lf = find_subslice(part, b"\n\n").map(|p| (p, 2usize));
-    let (pos, sep_len) = match (crlf, lf) {
-        (Some(a), Some(b)) => {
-            if a.0 <= b.0 {
-                a
-            } else {
-                b
-            }
-        }
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => return None,
-    };
-    Some((&part[..pos], &part[pos + sep_len..]))
 }

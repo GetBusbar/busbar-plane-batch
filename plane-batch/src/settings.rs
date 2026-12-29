@@ -7,6 +7,8 @@ use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::json;
 use serde::Deserialize;
 
+use crate::translate::is_safe_path_id;
+
 /// JSON Schema for the `batches:` instance settings block.
 pub const SCHEMA: &str = include_str!("../settings.schema.json");
 
@@ -120,7 +122,7 @@ pub struct ProviderOptions {
     /// Optional IAM role ARN for AWS Bedrock `CreateModelInvocationJob`.
     #[serde(default)]
     pub bedrock_role_arn: Option<String>,
-    /// Optional batch pricing discount hint (default 50%).
+    /// Validated operator metadata hint (0..=100; not applied to token unit counts).
     #[serde(default)]
     pub batch_discount_percent: Option<u8>,
 }
@@ -132,8 +134,80 @@ impl ProviderOptions {
         if trimmed.is_empty() || trimmed == "{}" {
             return Ok(Self::default());
         }
-        json::parse_str::<Self>(trimmed)
-            .map_err(|_| Fail::refused_because(refused::R_CONFIG, "invalid batch provider options"))
+        let val: json::Value = json::parse_str(trimmed).map_err(|_| {
+            Fail::refused_because(refused::R_CONFIG, "invalid batch provider options")
+        })?;
+        let json::Value::Object(map) = val else {
+            return Err(Fail::refused_because(
+                refused::R_CONFIG,
+                "batch provider options must be a JSON object",
+            ));
+        };
+        if map.values().any(json::Value::is_null) {
+            return Err(Fail::refused_because(
+                refused::R_CONFIG,
+                "batch provider options must not contain null values",
+            ));
+        }
+        let opts: Self = json::parse_str(trimmed).map_err(|_| {
+            Fail::refused_because(refused::R_CONFIG, "invalid batch provider options")
+        })?;
+        if let Some(ver) = opts.anthropic_version.as_deref() {
+            if !(1..=64).contains(&ver.len()) || ver.bytes().any(|b| b.is_ascii_control()) {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    "invalid provider option `anthropic_version`",
+                ));
+            }
+        }
+        if let Some(ver) = opts.gemini_api_version.as_deref() {
+            if !(1..=32).contains(&ver.len()) || !is_safe_path_id(ver) {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    "invalid provider option `gemini_api_version`",
+                ));
+            }
+        }
+        for (name, opt) in [
+            ("s3_input_prefix", opts.s3_input_prefix.as_deref()),
+            ("s3_output_prefix", opts.s3_output_prefix.as_deref()),
+        ] {
+            if let Some(prefix) = opt {
+                if !(5..=512).contains(&prefix.len())
+                    || !prefix.starts_with("s3://")
+                    || prefix
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    return Err(Fail::refused_because(
+                        refused::R_CONFIG,
+                        format!("invalid provider option `{name}`"),
+                    ));
+                }
+            }
+        }
+        if let Some(arn) = opts.bedrock_role_arn.as_deref() {
+            if !(10..=512).contains(&arn.len())
+                || !arn.starts_with("arn:")
+                || arn
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    "invalid provider option `bedrock_role_arn`",
+                ));
+            }
+        }
+        if let Some(pct) = opts.batch_discount_percent {
+            if pct > 100 {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    "provider option `batch_discount_percent` must be between 0 and 100",
+                ));
+            }
+        }
+        Ok(opts)
     }
 
     /// Return the Anthropic API version header value.
@@ -178,21 +252,48 @@ pub fn parse(raw: &[u8]) -> Result<Settings, Fail> {
     if raw.is_empty() {
         return Ok(Settings::default());
     }
-    let parsed: RawSettings = json::parse(raw).map_err(|_| {
+    let val: json::Value = json::parse(raw).map_err(|_| {
         Fail::refused_because(refused::R_CONFIG, "batches settings must be a JSON object")
     })?;
-    if parsed.models.as_ref().is_some_and(|v| !v.is_object()) {
+    let json::Value::Object(root) = val else {
         return Err(Fail::refused_because(
             refused::R_CONFIG,
-            "batches.models must be a JSON object",
+            "batches settings must be a JSON object",
         ));
+    };
+    for key in ["models", "pools"] {
+        if let Some(section) = root.get(key) {
+            let json::Value::Object(map) = section else {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    format!("batches.{key} must be a JSON object"),
+                ));
+            };
+            if !map.values().all(json::Value::is_object) {
+                return Err(Fail::refused_because(
+                    refused::R_CONFIG,
+                    format!("batches.{key} entries must be JSON objects"),
+                ));
+            }
+        }
     }
-    if parsed.pools.as_ref().is_some_and(|v| !v.is_object()) {
-        return Err(Fail::refused_because(
-            refused::R_CONFIG,
-            "batches.pools must be a JSON object",
-        ));
+    if let Some(limits_val) = root.get("limits") {
+        let json::Value::Object(map) = limits_val else {
+            return Err(Fail::refused_because(
+                refused::R_CONFIG,
+                "batches.limits must be a JSON object",
+            ));
+        };
+        if map.values().any(json::Value::is_null) {
+            return Err(Fail::refused_because(
+                refused::R_CONFIG,
+                "batches.limits must not contain null values",
+            ));
+        }
     }
+    let parsed: RawSettings = json::parse(raw)
+        .map_err(|_| Fail::refused_because(refused::R_CONFIG, "invalid batches settings"))?;
+    let _ = (&parsed.models, &parsed.pools);
 
     let mut limits = Limits::default();
     if let Some(rl) = parsed.limits {
