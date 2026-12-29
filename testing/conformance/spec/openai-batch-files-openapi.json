@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OpenAI Batch API and Files API Contract Schemas",
+  "description": "Pinned JSON Schema 2020-12 extraction from official openai/openai-openapi openapi.yaml for /v1/files and /v1/batches.",
+  "x-source-repo": "https://github.com/openai/openai-openapi",
+  "x-source-commit": "62d7cac5fbb5ed2cc44ebe113812ed4b490a18a4",
+  "x-source-file": "openapi.yaml",
+  "x-source-sha256": "4025c898ced72b216471519e2fd09f6f8df4efbf9390096124fe0cdf9b2a4da7",
+  "$defs": {
+    "OpenAIFile": {
+      "type": "object",
+      "required": ["id", "object", "bytes", "created_at", "filename", "purpose", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "object": { "type": "string", "const": "file" },
+        "bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "expires_at": { "type": ["integer", "null"], "minimum": 0 },
+        "filename": { "type": "string", "minLength": 1 },
+        "purpose": {
+          "type": "string",
+          "enum": [
+            "assistants",
+            "assistants_output",
+            "batch",
+            "batch_output",
+            "fine-tune",
+            "fine-tune-results",
+            "vision",
+            "user_data",
+            "evals"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["uploaded", "processed", "error"]
+        },
+        "status_details": { "type": ["string", "null"] }
+      }
+    },
+    "ListFilesResponse": {
+      "type": "object",
+      "required": ["object", "data", "first_id", "last_id", "has_more"],
+      "properties": {
+        "object": { "type": "string", "const": "list" },
+        "data": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OpenAIFile" }
+        },
+        "first_id": { "type": "string" },
+        "last_id": { "type": "string" },
+        "has_more": { "type": "boolean" }
+      }
+    },
+    "DeleteFileResponse": {
+      "type": "object",
+      "required": ["id", "object", "deleted"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "object": { "type": "string", "const": "file" },
+        "deleted": { "type": "boolean" }
+      }
+    },
+    "CreateBatchRequest": {
+      "type": "object",
+      "required": ["input_file_id", "endpoint", "completion_window"],
+      "properties": {
+        "input_file_id": { "type": "string", "minLength": 1 },
+        "endpoint": {
+          "type": "string",
+          "enum": [
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/embeddings",
+            "/v1/completions",
+            "/v1/moderations",
+            "/v1/images/generations",
+            "/v1/images/edits"
+          ]
+        },
+        "completion_window": { "type": "string", "enum": ["24h"] },
+        "metadata": {
+          "type": ["object", "null"],
+          "maxProperties": 16,
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "BatchError": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "param": { "type": ["string", "null"] },
+        "line": { "type": ["integer", "null"] }
+      }
+    },
+    "BatchRequestCounts": {
+      "type": "object",
+      "required": ["total", "completed", "failed"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "completed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "BatchUsage": {
+      "type": "object",
+      "required": [
+        "input_tokens",
+        "input_tokens_details",
+        "output_tokens",
+        "output_tokens_details",
+        "total_tokens"
+      ],
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "input_tokens_details": {
+          "type": "object",
+          "required": ["cached_tokens"],
+          "properties": {
+            "cached_tokens": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens_details": {
+          "type": "object",
+          "required": ["reasoning_tokens"],
+          "properties": {
+            "reasoning_tokens": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "total_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Batch": {
+      "type": "object",
+      "required": [
+        "id",
+        "object",
+        "endpoint",
+        "input_file_id",
+        "completion_window",
+        "status",
+        "created_at",
+        "request_counts"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "object": { "type": "string", "const": "batch" },
+        "endpoint": { "type": "string", "minLength": 1 },
+        "model": { "type": ["string", "null"] },
+        "errors": {
+          "type": ["object", "null"],
+          "properties": {
+            "object": { "type": "string", "const": "list" },
+            "data": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/BatchError" }
+            }
+          }
+        },
+        "input_file_id": { "type": "string", "minLength": 1 },
+        "completion_window": { "type": "string", "enum": ["24h"] },
+        "status": {
+          "type": "string",
+          "enum": [
+            "validating",
+            "failed",
+            "in_progress",
+            "finalizing",
+            "completed",
+            "expired",
+            "cancelling",
+            "cancelled"
+          ]
+        },
+        "output_file_id": { "type": ["string", "null"] },
+        "error_file_id": { "type": ["string", "null"] },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "in_progress_at": { "type": ["integer", "null"], "minimum": 0 },
+        "expires_at": { "type": ["integer", "null"], "minimum": 0 },
+        "finalizing_at": { "type": ["integer", "null"], "minimum": 0 },
+        "completed_at": { "type": ["integer", "null"], "minimum": 0 },
+        "failed_at": { "type": ["integer", "null"], "minimum": 0 },
+        "expired_at": { "type": ["integer", "null"], "minimum": 0 },
+        "cancelling_at": { "type": ["integer", "null"], "minimum": 0 },
+        "cancelled_at": { "type": ["integer", "null"], "minimum": 0 },
+        "request_counts": { "$ref": "#/$defs/BatchRequestCounts" },
+        "usage": {
+          "anyOf": [
+            { "$ref": "#/$defs/BatchUsage" },
+            { "type": "null" }
+          ]
+        },
+        "metadata": {
+          "type": ["object", "null"],
+          "maxProperties": 16,
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "ListBatchesResponse": {
+      "type": "object",
+      "required": ["object", "data", "has_more"],
+      "properties": {
+        "object": { "type": "string", "const": "list" },
+        "data": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Batch" }
+        },
+        "first_id": { "type": ["string", "null"] },
+        "last_id": { "type": ["string", "null"] },
+        "has_more": { "type": "boolean" }
+      }
+    },
+    "BatchRequestOutput": {
+      "type": "object",
+      "required": ["id", "custom_id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "custom_id": { "type": "string", "minLength": 1 },
+        "response": {
+          "type": ["object", "null"],
+          "required": ["status_code", "request_id", "body"],
+          "properties": {
+            "status_code": { "type": "integer", "minimum": 100, "maximum": 599 },
+            "request_id": { "type": "string" },
+            "body": { "type": "object" }
+          }
+        },
+        "error": {
+          "type": ["object", "null"],
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "string" },
+            "message": { "type": "string" }
+          }
+        }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": ["type", "message", "param", "code"],
+          "properties": {
+            "type": { "type": "string", "minLength": 1 },
+            "message": { "type": "string", "minLength": 1 },
+            "param": { "type": ["string", "null"] },
+            "code": { "type": ["string", "null"] }
+          }
+        }
+      }
+    }
+  }
+}

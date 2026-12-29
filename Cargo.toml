@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Workspace for the Batch API (/v1/batches, /v1/files) plane plugin:
+#   - `plane-batch`: logic rlib (linked into a busbar distribution or wrapped by the cdylib)
+#   - `plane-batch-plugin`: thin cdylib exporting `busbar_plugin` behind `--features dropped-in`
+[workspace]
+resolver = "2"
+members = [
+    "plane-batch",
+    "plane-batch-plugin",
+]
+
+[workspace.metadata.busbar]
+test-only-features = ["golden"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/GetBusbar/busbar-plane-batch"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+needless_update = "allow"
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"
+assigning_clones = "deny"
+cloned_instead_of_copied = "deny"
+unnecessary_to_owned = "deny"
+mutex_atomic = "deny"
+rc_buffer = "deny"
+large_stack_arrays = "deny"
+large_futures = "deny"
+
+[workspace.dependencies]
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "c811123b4fae58fefc2cc10468d08b147be9864e", version = "=1.6.0-rc.2" }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

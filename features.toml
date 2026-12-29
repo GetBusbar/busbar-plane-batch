@@ -1,0 +1,22 @@
+schema = "busbar.plane.features/1"
+plane = "batch"
+
+[[feature]]
+id = "batch.files.lifecycle"
+description = "OpenAI-compatible /v1/files upload, list, retrieve, delete, and content download with caller-scoped tenant isolation"
+claimed_in = ["README.md"]
+
+[[feature]]
+id = "batch.jobs.lifecycle"
+description = "OpenAI-compatible /v1/batches create, list, retrieve, cancel, and durable recovery with run-once RUN_USAGE billing"
+claimed_in = ["README.md"]
+
+[[feature]]
+id = "batch.providers.translate"
+description = "Cross-provider Batch API translation across OpenAI, Anthropic Message Batches, Google Gemini Batch API, and AWS Bedrock Batch"
+claimed_in = ["README.md"]
+
+[[feature]]
+id = "batch.governance.pii_and_budget"
+description = "Pre-flight batch token caps, deterministic PII screening (audit, redact, block), RQ_PROJECT guardrail hooks, and compliance audit events"
+claimed_in = ["README.md"]

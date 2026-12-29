@@ -1,0 +1,105 @@
+# Conformance cases for busbar-plane-batch (format busbar.conformance.cases/1).
+format = "busbar.conformance.cases/1"
+kind = "plane"
+
+[source]
+dir = "../.."
+
+[image]
+former_names = ["batches", "batch"]
+
+[describe]
+name = "busbar-plane-batch"
+schema = true
+
+# D_ROOT_TERM
+[[describe.items]]
+tag = 0x019E
+body = "batches"
+
+# D_REQUIRES_SECTION
+[[describe.items]]
+tag = 0x01B2
+body = "providers"
+
+# D_UPSTREAM_PATH
+[[describe.items]]
+tag = 0x4002
+body = "/models/*"
+
+# D_GROUP_PATH
+[[describe.items]]
+tag = 0x4003
+body = "/pools/*"
+
+# D_PROVIDER_PROTOCOL
+[[describe.items]]
+tag = 0x01BC
+body = "openai"
+
+[[describe.items]]
+tag = 0x01BC
+body = "anthropic"
+
+[[describe.items]]
+tag = 0x01BC
+body = "gemini"
+
+[[describe.items]]
+tag = 0x01BC
+body = "bedrock"
+
+[[open]]
+name = "default empty batch settings open"
+settings = {}
+expect = "ok"
+
+[[open]]
+name = "unknown pii_screening_mode is refused"
+settings = { limits = { pii_screening_mode = "invalid_mode" } }
+expect = "config"
+code = "R_CONFIG"
+
+[[plane]]
+name = "batch plane enforces batch create validation locally"
+settings = {}
+
+# Invalid JSON body on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = "not json"
+status = 400
+
+# Empty input_file_id on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = '{"input_file_id":"","endpoint":"/v1/chat/completions","completion_window":"24h"}'
+status = 400
+
+# Unsupported completion_window on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = '{"input_file_id":"file-1","endpoint":"/v1/chat/completions","completion_window":"1h"}'
+status = 400
+
+# Unsupported endpoint on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = '{"input_file_id":"file-1","endpoint":"/v1/unknown","completion_window":"24h"}'
+status = 400
