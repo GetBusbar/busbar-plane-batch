@@ -1,0 +1,165 @@
+# Conformance cases for busbar-plane-batch (format busbar.conformance.cases/1).
+format = "busbar.conformance.cases/1"
+kind = "plane"
+
+[source]
+dir = "../.."
+
+[image]
+former_names = ["batches", "batch"]
+
+[describe]
+name = "busbar-plane-batch"
+schema = true
+
+# D_ROOT_TERM
+[[describe.items]]
+tag = 0x019E
+body = "batches"
+
+# D_REQUIRES_SECTION
+[[describe.items]]
+tag = 0x01B2
+body = "providers"
+
+# D_UPSTREAM_PATH
+[[describe.items]]
+tag = 0x4002
+body = "/models/*"
+
+# D_GROUP_PATH
+[[describe.items]]
+tag = 0x4003
+body = "/pools/*"
+
+# D_PROVIDER_PROTOCOL
+[[describe.items]]
+tag = 0x01BC
+body = "openai"
+
+[[describe.items]]
+tag = 0x01BC
+body = "anthropic"
+
+[[describe.items]]
+tag = 0x01BC
+body = "gemini"
+
+[[describe.items]]
+tag = 0x01BC
+body = "bedrock"
+
+[[open]]
+name = "default empty batch settings open"
+settings = {}
+expect = "ok"
+
+[[open]]
+name = "unknown pii_screening_mode is refused"
+settings = { limits = { pii_screening_mode = "invalid_mode" } }
+expect = "config"
+code = "R_CONFIG"
+
+[[plane]]
+name = "batch plane enforces batch create validation locally"
+settings = {}
+
+# Invalid JSON body on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = "not json"
+status = 400
+
+# Empty input_file_id on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = '{"input_file_id":"","endpoint":"/v1/chat/completions","completion_window":"24h"}'
+status = 400
+
+# Unsupported completion_window on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = '{"input_file_id":"file-1","endpoint":"/v1/chat/completions","completion_window":"1h"}'
+status = 400
+
+# Unsupported endpoint on POST /v1/batches is refused locally with 400.
+[[plane.cases]]
+route = 6
+auth = 1
+method = "POST"
+path = "/v1/batches"
+headers = [["content-type", "application/json"]]
+body = '{"input_file_id":"file-1","endpoint":"/v1/unknown","completion_window":"24h"}'
+status = 400
+
+# Invalid Content-Type on POST /v1/files is refused locally with 400.
+[[plane.cases]]
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/files"
+headers = [["content-type", "application/json"]]
+body = '{}'
+status = 400
+
+# Invalid path traversal file_id on GET /v1/files/{file_id} is refused locally with 400.
+[[plane.cases]]
+route = 3
+auth = 1
+method = "GET"
+path = "/v1/files/.."
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in file_id on DELETE /v1/files/{file_id} is refused locally with 400.
+[[plane.cases]]
+route = 4
+auth = 1
+method = "DELETE"
+path = "/v1/files/bad%2fid"
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in file_id on GET /v1/files/{file_id}/content is refused locally with 400.
+[[plane.cases]]
+route = 5
+auth = 1
+method = "GET"
+path = "/v1/files/bad%2fid/content"
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in batch_id on GET /v1/batches/{batch_id} is refused locally with 400.
+[[plane.cases]]
+route = 8
+auth = 1
+method = "GET"
+path = "/v1/batches/bad%2fid"
+headers = []
+body = ""
+status = 400
+
+# Encoded slash in batch_id on POST /v1/batches/{batch_id}/cancel is refused locally with 400.
+[[plane.cases]]
+route = 9
+auth = 1
+method = "POST"
+path = "/v1/batches/bad%2fid/cancel"
+headers = []
+body = ""
+status = 400

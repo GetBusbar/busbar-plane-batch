@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Busbar Batch Plane Settings",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "models": {
+      "type": "object",
+      "description": "Batch-capable model registrations (core consumes upstream connection fields).",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "pools": {
+      "type": "object",
+      "description": "Named batch routing pools (core consumes group routing and breaker settings).",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_file_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 209715200,
+          "default": 33554432
+        },
+        "max_requests_per_batch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000,
+          "default": 50000
+        },
+        "max_estimated_tokens_per_batch": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "max_inline_stage_chunks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 32
+        },
+        "default_completion_window": {
+          "type": "string",
+          "enum": ["24h"],
+          "default": "24h"
+        },
+        "default_file_ttl_secs": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 2592000,
+          "default": 2592000
+        },
+        "pii_screening_mode": {
+          "type": "string",
+          "enum": ["off", "audit", "redact", "block"],
+          "default": "audit"
+        },
+        "allowed_endpoints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^/v1/"
+          },
+          "minItems": 1
+        }
+      }
+    }
+  }
+}

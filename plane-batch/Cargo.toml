@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-plane-batch"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone Batch API (/v1/batches, /v1/files) plane plugin for Busbar targeting the frozen 1.6.0 plugin ABI."
+
+[lints]
+workspace = true
+
+[lib]
+name = "busbar_plane_batch"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): enables SDK host-side ABI test helpers.
+golden = ["busbar-plugin-sdk/host", "busbar-plugin-sdk/json-schema"]
+
+[dependencies]
+busbar-plugin-sdk = { workspace = true, features = ["json", "codec", "date"] }
+serde = { workspace = true }

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-plane-batch-plugin"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party kind:plane plugin cdylib for the Batch API plane (`module: batches`)."
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+dropped-in = []
+
+[dependencies]
+busbar-plane-batch = { path = "../plane-batch" }
+busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+busbar-plane-batch = { path = "../plane-batch", features = ["golden"] }
