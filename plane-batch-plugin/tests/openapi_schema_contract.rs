@@ -409,3 +409,21 @@ fn r2_gemini_jsonl_input_and_results_contract() {
             .expect("translated Gemini line must match BatchRequestOutput schema");
     }
 }
+
+#[test]
+fn r3_red_create_batch_request_validates_output_expires_after() {
+    let create_schema = compile_def("CreateBatchRequest");
+    create_schema
+        .validate(
+            br#"{"input_file_id":"file-1","endpoint":"/v1/chat/completions","completion_window":"24h","output_expires_after":{"anchor":"created_at","seconds":3600}}"#,
+        )
+        .expect("valid output_expires_after must satisfy CreateBatchRequest schema");
+    assert!(
+        create_schema
+            .validate(
+                br#"{"input_file_id":"file-1","endpoint":"/v1/chat/completions","completion_window":"24h","output_expires_after":{"anchor":"bad","seconds":0}}"#,
+            )
+            .is_err(),
+        "invalid output_expires_after must fail CreateBatchRequest schema"
+    );
+}
