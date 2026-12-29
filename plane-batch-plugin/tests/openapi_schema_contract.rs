@@ -9,7 +9,9 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plane_batch::settings::PROVIDER_SCHEMA;
+use busbar_plane_batch::settings::{
+    parse as parse_settings, PROVIDER_SCHEMA, SCHEMA as SETTINGS_SCHEMA,
+};
 use busbar_plane_batch::translate::{
     translate_anthropic_results_jsonl, translate_batch_response, translate_gemini_results_jsonl,
     translate_openai_jsonl_to_gemini_jsonl, BatchResponseCtx,
@@ -496,4 +498,86 @@ fn r4_red_provider_schema_rejects_empty_s3_bucket_and_bad_gemini_version() {
     provider_schema
         .validate(br#"{"gemini_api_version":"v1_beta.2-rc1","s3_input_prefix":"s3://bucket/in"}"#)
         .expect("valid gemini_api_version and s3_input_prefix must pass PROVIDER_SCHEMA");
+}
+
+#[test]
+fn r4_cov_f60_batch_errors_schema_for_gemini_and_bedrock() {
+    let batch_schema = compile_def("Batch");
+    for (proto, raw) in [
+        (
+            "gemini",
+            &br#"{"name":"batches/gem_err","metadata":{"state":"BATCH_STATE_FAILED","createTime":"2026-12-28T00:00:00Z","endTime":"2026-12-28T01:00:00Z"},"error":{"code":13,"message":"internal failure"}}"#[..],
+        ),
+        (
+            "bedrock",
+            &br#"{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/fail1","status":"Failed","modelId":"anthropic.claude-3-5-sonnet-20241022-v2:0","message":"input prefix missing","submitTime":"2026-12-28T00:00:00Z","endTime":"2026-12-28T01:00:00Z"}"#[..],
+        ),
+    ] {
+        let tr = translate_batch_response(
+            proto,
+            &BatchResponseCtx {
+                busbar_batch_id: "batch_err_schema",
+                input_file_id: "file-1",
+                endpoint: "/v1/chat/completions",
+                model: Some("test-model"),
+                completion_window: "24h",
+                metadata: None,
+                now_s: 1767000000,
+            },
+            raw,
+        )
+        .unwrap_or_else(|e| panic!("translate {proto}: {e}"));
+        assert!(tr.batch.errors.is_some(), "{proto} must populate Batch.errors");
+        batch_schema
+            .validate(&json::to_vec(&tr.batch).expect("json"))
+            .unwrap_or_else(|e| panic!("{proto} error-bearing Batch failed schema: {e}"));
+    }
+}
+
+#[test]
+fn r4_cov_f61_settings_schema_and_parse_bounds_agree() {
+    let schema = SchemaCheck::new(SETTINGS_SCHEMA.as_bytes()).expect("compile settings SCHEMA");
+    for valid in [
+        &br#"{}"#[..],
+        &br#"{"models":{"gpt":{"x":1}},"pools":{"p":{"y":2}},"limits":{"max_file_bytes":1024,"max_requests_per_batch":1,"max_estimated_tokens_per_batch":0,"max_inline_stage_chunks":1,"default_completion_window":"24h","default_file_ttl_secs":60,"pii_screening_mode":"redact","allowed_endpoints":["/v1/chat/completions"]}}"#[..],
+        &br#"{"limits":{"max_file_bytes":209715200,"max_requests_per_batch":50000,"max_inline_stage_chunks":64,"default_file_ttl_secs":2592000}}"#[..],
+    ] {
+        assert!(
+            schema.validate(valid).is_ok(),
+            "settings schema must accept {}",
+            String::from_utf8_lossy(valid)
+        );
+        assert!(
+            parse_settings(valid).is_ok(),
+            "settings::parse must accept {}",
+            String::from_utf8_lossy(valid)
+        );
+    }
+    for invalid in [
+        &br#"[] "#[..],
+        &br#"{"unknown":1}"#[..],
+        &br#"{"limits":{"max_file_bytes":1023}}"#[..],
+        &br#"{"limits":{"max_file_bytes":209715201}}"#[..],
+        &br#"{"limits":{"max_requests_per_batch":0}}"#[..],
+        &br#"{"limits":{"max_requests_per_batch":50001}}"#[..],
+        &br#"{"limits":{"max_inline_stage_chunks":0}}"#[..],
+        &br#"{"limits":{"max_inline_stage_chunks":65}}"#[..],
+        &br#"{"limits":{"default_file_ttl_secs":59}}"#[..],
+        &br#"{"limits":{"default_file_ttl_secs":2592001}}"#[..],
+        &br#"{"limits":{"default_completion_window":"1h"}}"#[..],
+        &br#"{"limits":{"allowed_endpoints":[]}}"#[..],
+        &br#"{"limits":{"allowed_endpoints":["/chat/completions"]}}"#[..],
+        &br#"{"limits":{"unknown_limit":1}}"#[..],
+    ] {
+        assert!(
+            schema.validate(invalid).is_err(),
+            "settings schema must reject {}",
+            String::from_utf8_lossy(invalid)
+        );
+        assert!(
+            parse_settings(invalid).is_err(),
+            "settings::parse must reject {}",
+            String::from_utf8_lossy(invalid)
+        );
+    }
 }
