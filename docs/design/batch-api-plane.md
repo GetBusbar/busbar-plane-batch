@@ -8,7 +8,7 @@ Prove whether Busbar's frozen 1.6.0 plugin ABI (`kind: plane`, ABI 1) can host a
 
 ## Architecture Summary
 
-`crates/busbar-plane-batch` exports a single `typed_plugin!(Plane, BatchPlane, former_names: "batches", "batch")` using only `busbar-plugin-sdk` (`features = ["json", "codec", "date"]`) and `serde`. No crypto crates, no `unsafe`, and no changes to `crates/busbar-plugin-sdk`, `crates/busbar-engine`, `crates/busbar-host`, `crates/busbar-config`, or `dist/default`.
+`plane-batch` and `plane-batch-plugin` export a single `typed_plugin!(Plane, BatchPlane, former_names: "batches,batch")` using only `busbar-plugin-sdk` (`features = ["json", "codec", "date"]`) and `serde`. No crypto crates, no `unsafe`, and no changes to `crates/busbar-plugin-sdk`, `crates/busbar-engine`, `crates/busbar-host`, `crates/busbar-config`, or `dist/default`.
 
 ### Declared 1.6.0 Plane Surface
 
@@ -26,7 +26,7 @@ Prove whether Busbar's frozen 1.6.0 plugin ABI (`kind: plane`, ABI 1) can host a
 - `D_RETAIN_MAX`: `10_000` terminal batch records.
 - `D_PROJECT_KEY`: `batch_item_count`, `batch_estimated_input_tokens`, `batch_estimated_output_tokens`, `batch_endpoint`, `batch_purpose`, `batch_file_bytes`, `batch_model`.
 - `D_REWRITE_KEY`: `messages` (enables PII redaction hooks to rewrite JSONL prompts via `Plane::rewrite`).
-- `D_OUTPUT_CONTENT_TYPE`: `application/x-ndjson` (enables `RQ_OUTPUT` output gating on `/v1/files/{file_id}/content`).
+- `D_OUTPUT_CONTENT_TYPE`: `batch.output+ndjson` (enables `RQ_OUTPUT` output gating on `/v1/files/{file_id}/content`).
 
 ### Route & Admission Matrix
 
@@ -75,6 +75,6 @@ Four concrete **post-1.6.0 additive ABI gaps** were identified during implementa
 
 ## Third-Party Conformance
 
-Pinned official OpenAI OpenAPI 3.1 schema (`openai/openai-openapi` commit `62d7cac5fbb5ed2cc44ebe113812ed4b490a18a4`) is extracted in `testing/conformance/batch/spec/openai-batch-files-openapi.json` and validated by both:
-- `crates/busbar-plane-batch/tests/openapi_schema_contract.rs` (in-process JSON Schema 2020-12 verification via `busbar_plugin_sdk::json::SchemaCheck` in Rust CI), and
-- `testing/conformance/batch/batch_conformance.py` (HTTP contract + official OpenAI Python SDK `client.files` & `client.batches` conformance harness with positive and negative control legs).
+Pinned official OpenAI OpenAPI 3.1 schema (`openai/openai-openapi` commit `62d7cac5fbb5ed2cc44ebe113812ed4b490a18a4`) is extracted in `testing/conformance/spec/openai-batch-files-openapi.json` and validated by both:
+- `plane-batch-plugin/tests/openapi_schema_contract.rs` (in-process JSON Schema 2020-12 verification via `busbar_plugin_sdk::json::SchemaCheck` in Rust CI), and
+- `testing/conformance/batch_conformance.py` (HTTP contract + official OpenAI Python SDK `client.files` & `client.batches` conformance harness with positive and negative control legs).

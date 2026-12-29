@@ -12,11 +12,12 @@ use std::collections::BTreeMap;
 use busbar_plugin_sdk::json::{self, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::ProviderOptions;
+use crate::settings::{ProviderOptions, DEFAULT_COMPLETION_WINDOW_SECS};
 use crate::wire::{
-    extract_message_text, parse_rfc3339_to_unix, Batch, BatchError, BatchErrors, BatchInputLine,
-    BatchOutputError, BatchOutputLine, BatchOutputResponse, BatchRequestCounts, BatchStatus,
-    BatchUsage,
+    extract_message_text, parse_rfc3339_to_unix, Batch, BatchError, BatchErrors,
+    BatchFileExpirationAfter, BatchInputLine, BatchOutputError, BatchOutputLine,
+    BatchOutputResponse, BatchRequestCounts, BatchStatus, BatchUsage, InputTokensDetails,
+    OutputTokensDetails,
 };
 
 /// Supported upstream provider protocol words declared via `D_PROVIDER_PROTOCOL`.
@@ -64,6 +65,8 @@ pub fn join_path(base_path: &str, suffix: &str) -> String {
 pub struct CreateBatchInput<'a> {
     /// Target provider protocol word (`openai`, `anthropic`, `gemini`, `bedrock`).
     pub protocol: &'a str,
+    /// Busbar caller-visible batch identifier.
+    pub busbar_batch_id: &'a str,
     /// Resolved target model name.
     pub model: &'a str,
     /// OpenAI batch endpoint path (e.g. `/v1/chat/completions`).
@@ -76,6 +79,8 @@ pub struct CreateBatchInput<'a> {
     pub completion_window: &'a str,
     /// Optional caller metadata map.
     pub metadata: Option<&'a BTreeMap<String, String>>,
+    /// Optional output file expiration policy.
+    pub output_expires_after: Option<&'a BatchFileExpirationAfter>,
     /// Parsed JSONL batch items.
     pub items: &'a [BatchInputLine],
     /// Provider-level batch options.
@@ -86,6 +91,7 @@ pub struct CreateBatchInput<'a> {
 
 /// Translate an OpenAI batch creation request + JSONL items into the target provider's wire format.
 pub fn translate_create_batch(input: &CreateBatchInput<'_>) -> Result<TranslatedRequest, String> {
+    let _ = input.now_s;
     match input.protocol {
         "openai" => {
             #[derive(Serialize)]
@@ -95,12 +101,15 @@ pub fn translate_create_batch(input: &CreateBatchInput<'_>) -> Result<Translated
                 completion_window: &'a str,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 metadata: Option<&'a BTreeMap<String, String>>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                output_expires_after: Option<&'a BatchFileExpirationAfter>,
             }
             let body = json::to_vec(&OpenAICreate {
                 input_file_id: input.upstream_file_id,
                 endpoint: input.endpoint,
                 completion_window: input.completion_window,
                 metadata: input.metadata,
+                output_expires_after: input.output_expires_after,
             })
             .map_err(|_| String::from("failed to encode OpenAI batch create request"))?;
             Ok(TranslatedRequest {
@@ -111,12 +120,19 @@ pub fn translate_create_batch(input: &CreateBatchInput<'_>) -> Result<Translated
             })
         }
         "anthropic" => translate_anthropic_create(input.model, input.items, input.opts),
-        "gemini" => {
-            translate_gemini_create(input.model, input.input_file_id, input.items, input.opts)
-        }
-        "bedrock" => {
-            translate_bedrock_create(input.model, input.input_file_id, input.opts, input.now_s)
-        }
+        "gemini" => translate_gemini_create(
+            input.model,
+            input.input_file_id,
+            input.upstream_file_id,
+            input.items,
+            input.opts,
+        ),
+        "bedrock" => translate_bedrock_create(
+            input.model,
+            input.busbar_batch_id,
+            input.input_file_id,
+            input.opts,
+        ),
         other => Err(format!("unsupported batch provider protocol `{other}`")),
     }
 }
@@ -156,7 +172,10 @@ pub fn translate_get_batch(
         }
         "bedrock" => Ok(TranslatedRequest {
             method: "GET",
-            path: format!("/model-invocation-job/{upstream_id}"),
+            path: format!(
+                "/model-invocation-job/{}",
+                percent_encode_unreserved(upstream_id)
+            ),
             headers: Vec::new(),
             body: Vec::new(),
         }),
@@ -199,7 +218,10 @@ pub fn translate_cancel_batch(
         }
         "bedrock" => Ok(TranslatedRequest {
             method: "POST",
-            path: format!("/model-invocation-job/{upstream_id}/stop"),
+            path: format!(
+                "/model-invocation-job/{}/stop",
+                percent_encode_unreserved(upstream_id)
+            ),
             headers: Vec::new(),
             body: Vec::new(),
         }),
@@ -235,7 +257,11 @@ pub fn translate_batch_response(
         "openai" => {
             let mut batch: Batch = json::parse(raw_body)
                 .map_err(|e| format!("failed to parse OpenAI Batch response: {e}"))?;
+            if !is_safe_path_id(&batch.id) {
+                return Err(String::from("OpenAI Batch response contained invalid `id`"));
+            }
             let upstream_id = batch.id.clone();
+            ctx.busbar_batch_id.clone_into(&mut batch.id);
             ctx.input_file_id.clone_into(&mut batch.input_file_id);
             if batch.model.is_none() {
                 batch.model = ctx.model.map(str::to_owned);
@@ -261,6 +287,35 @@ pub fn translate_batch_response(
 pub fn translate_anthropic_results_jsonl(
     raw_jsonl: &[u8],
     default_model: &str,
+) -> Result<(Vec<u8>, Vec<u8>, BatchUsage), String> {
+    translate_anthropic_results_inner(raw_jsonl, default_model, true, true)
+}
+
+/// Translate Anthropic Message Batches `results_url` JSONL into only the requested projection
+/// (`output` or `error` JSONL) along with aggregated token usage.
+pub(crate) fn translate_anthropic_results_projection(
+    raw_jsonl: &[u8],
+    default_model: &str,
+    is_error_projection: bool,
+) -> Result<(Vec<u8>, BatchUsage), String> {
+    let (ok_out, err_out, usage) = translate_anthropic_results_inner(
+        raw_jsonl,
+        default_model,
+        !is_error_projection,
+        is_error_projection,
+    )?;
+    if is_error_projection {
+        Ok((err_out, usage))
+    } else {
+        Ok((ok_out, usage))
+    }
+}
+
+fn translate_anthropic_results_inner(
+    raw_jsonl: &[u8],
+    default_model: &str,
+    build_ok: bool,
+    build_err: bool,
 ) -> Result<(Vec<u8>, Vec<u8>, BatchUsage), String> {
     let text = std::str::from_utf8(raw_jsonl)
         .map_err(|_| String::from("Anthropic results JSONL is not valid UTF-8"))?;
@@ -288,25 +343,6 @@ pub fn translate_anthropic_results_jsonl(
 
         if rtype == "succeeded" {
             let msg = result.and_then(|r| r.get("message"));
-            let msg_id = msg
-                .and_then(|m| m.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("msg_batch")
-                .to_owned();
-            let model_name = msg
-                .and_then(|m| m.get("model"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(default_model);
-            let content_text = extract_message_text(msg.and_then(|m| m.get("content")));
-            let stop_reason = msg
-                .and_then(|m| m.get("stop_reason"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("end_turn");
-            let finish_reason = match stop_reason {
-                "max_tokens" => "length",
-                "tool_use" => "tool_calls",
-                _ => "stop",
-            };
             let in_tok = msg
                 .and_then(|m| m.get("usage"))
                 .and_then(|u| u.get("input_tokens"))
@@ -323,7 +359,8 @@ pub fn translate_anthropic_results_jsonl(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
 
-            total_usage.input_tokens = total_usage.input_tokens.saturating_add(in_tok);
+            let total_in_tok = in_tok.saturating_add(cache_read);
+            total_usage.input_tokens = total_usage.input_tokens.saturating_add(total_in_tok);
             total_usage.output_tokens = total_usage.output_tokens.saturating_add(out_tok);
             total_usage.input_tokens_details.cached_tokens = total_usage
                 .input_tokens_details
@@ -333,40 +370,62 @@ pub fn translate_anthropic_results_jsonl(
                 .input_tokens
                 .saturating_add(total_usage.output_tokens);
 
-            let chat_body = json::json!({
-                "id": format!("chatcmpl-{msg_id}"),
-                "object": "chat.completion",
-                "model": model_name,
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": content_text,
-                    },
-                    "finish_reason": finish_reason,
-                }],
-                "usage": {
-                    "prompt_tokens": in_tok,
-                    "completion_tokens": out_tok,
-                    "total_tokens": in_tok.saturating_add(out_tok),
-                },
-            });
+            if build_ok {
+                let msg_id = msg
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("msg_batch")
+                    .to_owned();
+                let model_name = msg
+                    .and_then(|m| m.get("model"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default_model);
+                let content_text = extract_message_text(msg.and_then(|m| m.get("content")));
+                let stop_reason = msg
+                    .and_then(|m| m.get("stop_reason"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("end_turn");
+                let finish_reason = match stop_reason {
+                    "max_tokens" => "length",
+                    "tool_use" => "tool_calls",
+                    _ => "stop",
+                };
 
-            let out_line = BatchOutputLine {
-                id: format!("batch_req_{idx}"),
-                custom_id,
-                response: Some(BatchOutputResponse {
-                    status_code: 200,
-                    request_id: msg_id,
-                    body: chat_body,
-                }),
-                error: None,
-            };
-            let encoded = json::to_vec(&out_line)
-                .map_err(|_| String::from("failed to encode translated OpenAI output line"))?;
-            ok_out.extend_from_slice(&encoded);
-            ok_out.push(b'\n');
-        } else {
+                let chat_body = json::json!({
+                    "id": format!("chatcmpl-{msg_id}"),
+                    "object": "chat.completion",
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": content_text,
+                        },
+                        "finish_reason": finish_reason,
+                    }],
+                    "usage": {
+                        "prompt_tokens": total_in_tok,
+                        "completion_tokens": out_tok,
+                        "total_tokens": total_in_tok.saturating_add(out_tok),
+                    },
+                });
+
+                let out_line = BatchOutputLine {
+                    id: format!("batch_req_{idx}"),
+                    custom_id,
+                    response: Some(BatchOutputResponse {
+                        status_code: 200,
+                        request_id: msg_id,
+                        body: chat_body,
+                    }),
+                    error: None,
+                };
+                let encoded = json::to_vec(&out_line)
+                    .map_err(|_| String::from("failed to encode translated OpenAI output line"))?;
+                ok_out.extend_from_slice(&encoded);
+                ok_out.push(b'\n');
+            }
+        } else if build_err {
             let err_msg = result
                 .and_then(|r| r.get("error"))
                 .and_then(|e| e.get("error").or(Some(e)))
@@ -442,8 +501,14 @@ fn translate_anthropic_create(
         let max_tokens = item
             .body
             .get("max_completion_tokens")
-            .or_else(|| item.body.get("max_tokens"))
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                item.body
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+            })
             .unwrap_or(1024);
         let temperature = item.body.get("temperature").and_then(|v| v.as_f64());
 
@@ -542,16 +607,47 @@ fn translate_anthropic_response(
 ) -> Result<TranslatedBatch, String> {
     let anth: AnthropicMessageBatch = json::parse(raw_body)
         .map_err(|e| format!("failed to parse Anthropic MessageBatch response: {e}"))?;
+    if !is_safe_path_id(&anth.id) {
+        return Err(String::from(
+            "Anthropic MessageBatch response contained invalid `id`",
+        ));
+    }
 
     let c = &anth.request_counts;
-    let total = c.processing + c.succeeded + c.errored + c.canceled + c.expired;
-    let failed = c.errored + c.canceled + c.expired;
+    let total = c
+        .processing
+        .saturating_add(c.succeeded)
+        .saturating_add(c.errored)
+        .saturating_add(c.canceled)
+        .saturating_add(c.expired);
+    let failed = c
+        .errored
+        .saturating_add(c.canceled)
+        .saturating_add(c.expired);
+
+    let created_at = anth
+        .created_at
+        .as_deref()
+        .and_then(parse_rfc3339_to_unix)
+        .unwrap_or(ctx.now_s);
+    let expires_at = anth
+        .expires_at
+        .as_deref()
+        .and_then(parse_rfc3339_to_unix)
+        .or(Some(
+            created_at.saturating_add(u64::from(DEFAULT_COMPLETION_WINDOW_SECS)),
+        ));
+    let ended_at = anth.ended_at.as_deref().and_then(parse_rfc3339_to_unix);
+    let cancelling_at = anth
+        .cancel_initiated_at
+        .as_deref()
+        .and_then(parse_rfc3339_to_unix);
 
     let status = match anth.processing_status.as_str() {
         "in_progress" => BatchStatus::InProgress,
         "canceling" => BatchStatus::Cancelling,
         "ended" => {
-            if c.canceled > 0 && c.succeeded == 0 {
+            if c.canceled > 0 && (cancelling_at.is_some() || c.succeeded == 0) {
                 BatchStatus::Cancelled
             } else if c.expired > 0 && c.succeeded == 0 {
                 BatchStatus::Expired
@@ -564,32 +660,17 @@ fn translate_anthropic_response(
         _ => BatchStatus::InProgress,
     };
 
-    let created_at = anth
-        .created_at
-        .as_deref()
-        .and_then(parse_rfc3339_to_unix)
-        .unwrap_or(ctx.now_s);
-    let expires_at = anth
-        .expires_at
-        .as_deref()
-        .and_then(parse_rfc3339_to_unix)
-        .or(Some(created_at.saturating_add(86_400)));
-    let ended_at = anth.ended_at.as_deref().and_then(parse_rfc3339_to_unix);
-    let cancelling_at = anth
-        .cancel_initiated_at
-        .as_deref()
-        .and_then(parse_rfc3339_to_unix);
-
     let results_path = anth
         .results_url
         .as_deref()
-        .map(extract_path_and_query)
+        .and_then(extract_path_and_query)
         .or_else(|| {
-            (status == BatchStatus::Completed)
+            status
+                .is_terminal()
                 .then(|| format!("/v1/messages/batches/{}/results", anth.id))
         });
 
-    let output_file_id = (status == BatchStatus::Completed && c.succeeded > 0)
+    let output_file_id = (status.is_terminal() && c.succeeded > 0)
         .then(|| format!("file-out-{}", ctx.busbar_batch_id));
     let error_file_id =
         (status.is_terminal() && failed > 0).then(|| format!("file-err-{}", ctx.busbar_batch_id));
@@ -633,6 +714,7 @@ fn translate_anthropic_response(
 fn translate_gemini_create(
     default_model: &str,
     input_file_id: &str,
+    upstream_file_id: &str,
     items: &[BatchInputLine],
     opts: &ProviderOptions,
 ) -> Result<TranslatedRequest, String> {
@@ -663,50 +745,69 @@ fn translate_gemini_create(
         requests: Vec<GemInlined>,
     }
     #[derive(Serialize)]
-    struct GemInputConfig {
-        requests: GemRequestsWrap,
+    struct GemInputConfig<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        file_name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requests: Option<GemRequestsWrap>,
     }
     #[derive(Serialize)]
-    struct GemBatchBody {
+    struct GemBatchBody<'a> {
         display_name: String,
-        input_config: GemInputConfig,
+        input_config: GemInputConfig<'a>,
     }
     #[derive(Serialize)]
-    struct GemEnvelope {
-        batch: GemBatchBody,
+    struct GemEnvelope<'a> {
+        batch: GemBatchBody<'a>,
     }
 
-    let mut reqs = Vec::with_capacity(items.len());
-    for item in items {
-        let mut contents = Vec::new();
-        if let Some(arr) = item.body.get("messages").and_then(|v| v.as_array()) {
-            for m in arr {
-                let role = match m.get("role").and_then(|v| v.as_str()).unwrap_or("user") {
-                    "assistant" => "model",
-                    _ => "user",
-                };
-                let text = extract_message_text(m.get("content"));
+    let input_config = if items.is_empty() && !upstream_file_id.is_empty() {
+        GemInputConfig {
+            file_name: Some(upstream_file_id),
+            requests: None,
+        }
+    } else if !items.is_empty() {
+        let mut reqs = Vec::with_capacity(items.len());
+        for item in items {
+            let mut contents = Vec::new();
+            if let Some(arr) = item.body.get("messages").and_then(|v| v.as_array()) {
+                for m in arr {
+                    let role = match m.get("role").and_then(|v| v.as_str()).unwrap_or("user") {
+                        "assistant" => "model",
+                        _ => "user",
+                    };
+                    let text = extract_message_text(m.get("content"));
+                    contents.push(GemContent {
+                        role: role.to_owned(),
+                        parts: vec![GemPart { text }],
+                    });
+                }
+            }
+            if contents.is_empty() {
+                let text = extract_message_text(
+                    item.body.get("input").or_else(|| item.body.get("prompt")),
+                );
                 contents.push(GemContent {
-                    role: role.to_owned(),
+                    role: String::from("user"),
                     parts: vec![GemPart { text }],
                 });
             }
-        }
-        if contents.is_empty() {
-            let text =
-                extract_message_text(item.body.get("input").or_else(|| item.body.get("prompt")));
-            contents.push(GemContent {
-                role: String::from("user"),
-                parts: vec![GemPart { text }],
+            reqs.push(GemInlined {
+                request: GemGenReq { contents },
+                metadata: GemMeta {
+                    key: item.custom_id.clone(),
+                },
             });
         }
-        reqs.push(GemInlined {
-            request: GemGenReq { contents },
-            metadata: GemMeta {
-                key: item.custom_id.clone(),
-            },
-        });
-    }
+        GemInputConfig {
+            file_name: None,
+            requests: Some(GemRequestsWrap { requests: reqs }),
+        }
+    } else {
+        return Err(String::from(
+            "Gemini batch requires either inline items or an upstream file_name",
+        ));
+    };
 
     let ver = opts.gemini_api_version();
     let model_seg = default_model
@@ -715,9 +816,7 @@ fn translate_gemini_create(
     let body = json::to_vec(&GemEnvelope {
         batch: GemBatchBody {
             display_name: format!("busbar-{input_file_id}"),
-            input_config: GemInputConfig {
-                requests: GemRequestsWrap { requests: reqs },
-            },
+            input_config,
         },
     })
     .map_err(|_| String::from("failed to encode Gemini batchGenerateContent payload"))?;
@@ -738,24 +837,27 @@ fn translate_gemini_response(
         json::parse(raw_body).map_err(|e| format!("failed to parse Gemini batch response: {e}"))?;
     let upstream_id = val
         .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(ctx.busbar_batch_id)
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_resource_ref(s))
+        .ok_or_else(|| String::from("Gemini batch response missing valid `name`"))?
         .to_owned();
     let meta = val.get("metadata");
     let state = meta
         .and_then(|m| m.get("state"))
         .or_else(|| val.get("state"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("JOB_STATE_PENDING");
 
     let status = match state {
-        "JOB_STATE_PENDING" | "JOB_STATE_QUEUED" => BatchStatus::Validating,
-        "JOB_STATE_RUNNING" => BatchStatus::InProgress,
-        "JOB_STATE_SUCCEEDED" => BatchStatus::Completed,
-        "JOB_STATE_FAILED" => BatchStatus::Failed,
-        "JOB_STATE_CANCELLING" => BatchStatus::Cancelling,
-        "JOB_STATE_CANCELLED" => BatchStatus::Cancelled,
-        "JOB_STATE_EXPIRED" => BatchStatus::Expired,
+        "BATCH_STATE_PENDING" | "BATCH_STATE_QUEUED" | "JOB_STATE_PENDING" | "JOB_STATE_QUEUED" => {
+            BatchStatus::Validating
+        }
+        "BATCH_STATE_RUNNING" | "JOB_STATE_RUNNING" => BatchStatus::InProgress,
+        "BATCH_STATE_SUCCEEDED" | "JOB_STATE_SUCCEEDED" => BatchStatus::Completed,
+        "BATCH_STATE_FAILED" | "JOB_STATE_FAILED" => BatchStatus::Failed,
+        "BATCH_STATE_CANCELLING" | "JOB_STATE_CANCELLING" => BatchStatus::Cancelling,
+        "BATCH_STATE_CANCELLED" | "JOB_STATE_CANCELLED" => BatchStatus::Cancelled,
+        "BATCH_STATE_EXPIRED" | "JOB_STATE_EXPIRED" => BatchStatus::Expired,
         _ => BatchStatus::InProgress,
     };
 
@@ -775,13 +877,60 @@ fn translate_gemini_response(
 
     let created_at = meta
         .and_then(|m| m.get("createTime"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .and_then(parse_rfc3339_to_unix)
         .unwrap_or(ctx.now_s);
     let end_time = meta
         .and_then(|m| m.get("endTime"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .and_then(parse_rfc3339_to_unix);
+
+    let raw_results_file = val
+        .get("response")
+        .and_then(|r| r.get("responsesFile"))
+        .or_else(|| val.get("dest").and_then(|d| d.get("fileName")))
+        .or_else(|| {
+            meta.and_then(|m| m.get("output"))
+                .and_then(|o| o.get("responsesFile"))
+        })
+        .or_else(|| {
+            meta.and_then(|m| m.get("dest"))
+                .and_then(|d| d.get("fileName"))
+        })
+        .and_then(Value::as_str);
+    let results_path = raw_results_file
+        .filter(|rp| rp.starts_with("files/") && is_safe_resource_ref(rp))
+        .map(str::to_owned);
+
+    let usage = val
+        .get("usageMetadata")
+        .or_else(|| val.get("response").and_then(|r| r.get("usageMetadata")))
+        .or_else(|| meta.and_then(|m| m.get("usageMetadata")))
+        .map(|um| {
+            let prompt_tokens = um
+                .get("promptTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = um
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached_tokens = um
+                .get("cachedContentTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total_tokens = um
+                .get("totalTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| prompt_tokens.saturating_add(output_tokens));
+            BatchUsage {
+                input_tokens: prompt_tokens,
+                input_tokens_details: InputTokensDetails { cached_tokens },
+                output_tokens,
+                output_tokens_details: OutputTokensDetails::default(),
+                total_tokens,
+            }
+        });
 
     let batch = Batch {
         id: ctx.busbar_batch_id.to_owned(),
@@ -797,8 +946,8 @@ fn translate_gemini_response(
         error_file_id: (status.is_terminal() && failed > 0)
             .then(|| format!("file-err-{}", ctx.busbar_batch_id)),
         created_at,
-        in_progress_at: Some(created_at),
-        expires_at: Some(created_at.saturating_add(86_400)),
+        in_progress_at: (status != BatchStatus::Validating).then_some(created_at),
+        expires_at: Some(created_at.saturating_add(u64::from(DEFAULT_COMPLETION_WINDOW_SECS))),
         finalizing_at: None,
         completed_at: (status == BatchStatus::Completed).then_some(end_time.unwrap_or(ctx.now_s)),
         failed_at: (status == BatchStatus::Failed).then_some(end_time.unwrap_or(ctx.now_s)),
@@ -810,22 +959,22 @@ fn translate_gemini_response(
             completed,
             failed,
         },
-        usage: None,
+        usage,
         metadata: ctx.metadata.cloned(),
     };
 
     Ok(TranslatedBatch {
         upstream_id,
         batch,
-        results_path: None,
+        results_path,
     })
 }
 
 fn translate_bedrock_create(
     model: &str,
+    busbar_batch_id: &str,
     input_file_id: &str,
     opts: &ProviderOptions,
-    now_s: u64,
 ) -> Result<TranslatedRequest, String> {
     let s3_in = opts.s3_input_prefix.as_deref().ok_or_else(|| {
         String::from("Bedrock batch provider requires `s3_input_prefix` in provider options")
@@ -838,10 +987,12 @@ fn translate_bedrock_create(
     })?;
 
     let input_uri = format!("{}/{input_file_id}.jsonl", s3_in.trim_end_matches('/'));
-    let output_uri = format!("{}/{input_file_id}/", s3_out.trim_end_matches('/'));
+    let output_uri = format!("{}/{busbar_batch_id}/", s3_out.trim_end_matches('/'));
+    let raw_job_name = format!("busbar-{}", busbar_batch_id.replace('_', "-"));
+    let job_name: String = raw_job_name.chars().take(63).collect();
 
     let payload = json::json!({
-        "jobName": format!("busbar-{input_file_id}-{now_s}"),
+        "jobName": job_name,
         "modelId": model,
         "roleArn": role_arn,
         "inputDataConfig": {
@@ -867,6 +1018,21 @@ fn translate_bedrock_create(
     })
 }
 
+fn find_bedrock_count(val: &Value, key: &str) -> Option<u64> {
+    val.get(key)
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .or_else(|| {
+            val.get("inputDataConfig")
+                .and_then(|c| c.get(key))
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        })
+        .or_else(|| {
+            val.get("stats")
+                .and_then(|s| s.get(key))
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        })
+}
+
 fn translate_bedrock_response(
     ctx: &BatchResponseCtx<'_>,
     raw_body: &[u8],
@@ -875,12 +1041,13 @@ fn translate_bedrock_response(
         .map_err(|e| format!("failed to parse Bedrock batch response: {e}"))?;
     let upstream_id = val
         .get("jobArn")
-        .and_then(|v| v.as_str())
-        .unwrap_or(ctx.busbar_batch_id)
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_resource_ref(s))
+        .ok_or_else(|| String::from("Bedrock batch response missing valid `jobArn`"))?
         .to_owned();
     let raw_status = val
         .get("status")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("Submitted");
 
     let status = match raw_status {
@@ -894,18 +1061,22 @@ fn translate_bedrock_response(
         _ => BatchStatus::InProgress,
     };
 
+    let total = find_bedrock_count(&val, "totalRecordCount").unwrap_or(0);
+    let completed = find_bedrock_count(&val, "successRecordCount").unwrap_or(0);
+    let failed = find_bedrock_count(&val, "errorRecordCount").unwrap_or(0);
+
     let created_at = val
         .get("submitTime")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .and_then(parse_rfc3339_to_unix)
         .unwrap_or(ctx.now_s);
     let end_time = val
         .get("endTime")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .and_then(parse_rfc3339_to_unix);
     let errors = val
         .get("message")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .filter(|m| !m.is_empty() && status == BatchStatus::Failed)
         .map(|msg| BatchErrors {
             object: String::from("list"),
@@ -923,7 +1094,7 @@ fn translate_bedrock_response(
         endpoint: ctx.endpoint.to_owned(),
         model: val
             .get("modelId")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::to_owned)
             .or_else(|| ctx.model.map(str::to_owned)),
         errors,
@@ -932,17 +1103,22 @@ fn translate_bedrock_response(
         status,
         output_file_id: (status == BatchStatus::Completed)
             .then(|| format!("file-out-{}", ctx.busbar_batch_id)),
-        error_file_id: None,
+        error_file_id: (status.is_terminal() && failed > 0)
+            .then(|| format!("file-err-{}", ctx.busbar_batch_id)),
         created_at,
-        in_progress_at: Some(created_at),
-        expires_at: Some(created_at.saturating_add(86_400)),
+        in_progress_at: (status != BatchStatus::Validating).then_some(created_at),
+        expires_at: Some(created_at.saturating_add(u64::from(DEFAULT_COMPLETION_WINDOW_SECS))),
         finalizing_at: None,
         completed_at: (status == BatchStatus::Completed).then_some(end_time.unwrap_or(ctx.now_s)),
         failed_at: (status == BatchStatus::Failed).then_some(end_time.unwrap_or(ctx.now_s)),
         expired_at: (status == BatchStatus::Expired).then_some(end_time.unwrap_or(ctx.now_s)),
         cancelling_at: None,
         cancelled_at: (status == BatchStatus::Cancelled).then_some(end_time.unwrap_or(ctx.now_s)),
-        request_counts: BatchRequestCounts::default(),
+        request_counts: BatchRequestCounts {
+            total,
+            completed,
+            failed,
+        },
         usage: None,
         metadata: ctx.metadata.cloned(),
     };
@@ -954,11 +1130,67 @@ fn translate_bedrock_response(
     })
 }
 
-fn extract_path_and_query(url: &str) -> String {
-    if url.starts_with('/') {
-        return url.to_owned();
+fn is_safe_path_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+        && !id.contains('?')
+        && !id.contains('#')
+        && !id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+fn is_safe_resource_ref(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('/')
+        && !id.contains("//")
+        && !id.contains('\\')
+        && !id.contains("..")
+        && !id.contains('?')
+        && !id.contains('#')
+        && !id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+fn percent_encode_unreserved(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len().saturating_mul(3));
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
     }
-    url.split_once("://")
-        .and_then(|(_, rest)| rest.find('/').map(|idx| rest[idx..].to_owned()))
-        .unwrap_or_else(|| String::from("/"))
+    out
+}
+
+fn extract_path_and_query(url: &str) -> Option<String> {
+    if url.is_empty() {
+        return None;
+    }
+    let path = if url.starts_with('/') {
+        url
+    } else {
+        let (_, rest) = url.split_once("://")?;
+        let idx = rest.find('/')?;
+        &rest[idx..]
+    };
+    if path.is_empty()
+        || !path.starts_with("/v1/messages/batches/")
+        || path.contains("//")
+        || path.contains("..")
+        || path.contains('\\')
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(path.to_owned())
 }

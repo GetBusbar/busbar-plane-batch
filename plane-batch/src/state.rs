@@ -96,6 +96,9 @@ pub struct FileRecord {
     /// True when the file exists only in caller-scoped staged chunks (not uploaded upstream yet).
     #[serde(default)]
     pub inline_only: bool,
+    /// True when this synthetic file record exists only in caller-scoped store (no upstream file).
+    #[serde(default)]
+    pub local_delete_only: bool,
     /// Number of PII pattern findings detected during upload screening.
     #[serde(default)]
     pub pii_findings: u32,

@@ -34,7 +34,7 @@ const DEFAULT_MAX_REQUESTS_PER_BATCH: usize = 50_000;
 /// Maximum number of 56 KiB staging chunks stored in core `LK_CALLER` records for inline-batch providers.
 const DEFAULT_MAX_INLINE_STAGE_CHUNKS: usize = 32;
 /// Maximum record TTL enforced by core (30 days in seconds).
-const MAX_RECORD_TTL_SECS: u64 = 30 * 24 * 3600;
+pub(crate) const MAX_RECORD_TTL_SECS: u64 = 30 * 24 * 3600;
 /// Default OpenAI batch completion window in seconds (24 hours).
 pub const DEFAULT_COMPLETION_WINDOW_SECS: u32 = 86_400;
 
@@ -181,7 +181,18 @@ pub fn parse(raw: &[u8]) -> Result<Settings, Fail> {
     let parsed: RawSettings = json::parse(raw).map_err(|_| {
         Fail::refused_because(refused::R_CONFIG, "batches settings must be a JSON object")
     })?;
-    let _ = (&parsed.models, &parsed.pools);
+    if parsed.models.as_ref().is_some_and(|v| !v.is_object()) {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            "batches.models must be a JSON object",
+        ));
+    }
+    if parsed.pools.as_ref().is_some_and(|v| !v.is_object()) {
+        return Err(Fail::refused_because(
+            refused::R_CONFIG,
+            "batches.pools must be a JSON object",
+        ));
+    }
 
     let mut limits = Limits::default();
     if let Some(rl) = parsed.limits {

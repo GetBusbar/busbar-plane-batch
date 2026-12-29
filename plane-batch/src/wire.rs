@@ -392,7 +392,7 @@ fn extract_multipart_boundary(content_type: &str) -> Option<String> {
         };
         if k.trim().eq_ignore_ascii_case("boundary") {
             let unquoted = v.trim().trim_matches('"');
-            if !unquoted.is_empty() && unquoted.len() <= 128 {
+            if !unquoted.is_empty() && unquoted.len() <= 128 && !unquoted.contains(['\r', '\n']) {
                 return Some(unquoted.to_owned());
             }
         }
@@ -413,7 +413,7 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
     let mut purpose = None::<String>;
     let mut expires_after_seconds = None::<u64>;
 
-    let mut cursor = find_subslice(body, delim_bytes)
+    let mut cursor = find_boundary_line(body, delim_bytes, 0, true)
         .ok_or_else(|| String::from("multipart boundary not found in request body"))?;
 
     while cursor < body.len() {
@@ -429,9 +429,8 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
             return Err(String::from("malformed multipart delimiter line"));
         }
 
-        let next = find_subslice(&body[cursor..], delim_bytes)
+        let part_end = find_boundary_line(body, delim_bytes, cursor, false)
             .ok_or_else(|| String::from("unterminated multipart part"))?;
-        let part_end = cursor + next;
         let mut raw_part = &body[cursor..part_end];
         if let Some(stripped) = raw_part.strip_suffix(b"\r\n") {
             raw_part = stripped;
@@ -471,8 +470,20 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
 
         match part_name.as_deref() {
             Some("file") => {
-                filename = Some(part_filename.unwrap_or_else(|| String::from("batch.jsonl")));
+                let fname = match part_filename {
+                    Some(f) if !f.trim().is_empty() => {
+                        if f.len() > 255 {
+                            return Err(String::from("filename exceeds 255 bytes"));
+                        }
+                        f
+                    }
+                    _ => String::from("batch.jsonl"),
+                };
+                filename = Some(fname);
                 if let Some(ct) = part_ct {
+                    if ct.is_empty() || ct.contains(['\r', '\n']) {
+                        return Err(String::from("invalid part Content-Type"));
+                    }
                     file_ct = ct;
                 }
                 file_bytes = Some(data.to_vec());
@@ -482,13 +493,24 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                     .map_err(|_| String::from("purpose field must be UTF-8"))?
                     .trim()
                     .to_owned();
+                if p.is_empty() || p.len() > 64 || p.contains(['\r', '\n']) {
+                    return Err(String::from("invalid purpose field"));
+                }
                 purpose = Some(p);
             }
             Some("expires_after[seconds]") => {
-                expires_after_seconds = std::str::from_utf8(data)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .or(expires_after_seconds);
+                let s = std::str::from_utf8(data)
+                    .map_err(|_| String::from("expires_after[seconds] must be UTF-8"))?
+                    .trim();
+                let secs = s.parse::<u64>().map_err(|_| {
+                    String::from("expires_after[seconds] must be a positive integer")
+                })?;
+                if secs == 0 {
+                    return Err(String::from(
+                        "expires_after[seconds] must be greater than 0",
+                    ));
+                }
+                expires_after_seconds = Some(secs);
             }
             _ => {}
         }
@@ -565,8 +587,8 @@ pub struct BatchJsonlAnalysis {
     pub estimated_output_tokens: u64,
     /// Number of PII matches found by built-in screening.
     pub pii_findings: u32,
-    /// Possibly redacted JSONL bytes (identical to input when no redaction occurred).
-    pub screened_bytes: Vec<u8>,
+    /// Redacted JSONL bytes when `PiiMode::Redact` modified one or more items.
+    pub screened_bytes: Option<Vec<u8>>,
 }
 
 /// Validate, analyze, and optionally PII-screen a `purpose=batch` JSONL payload.
@@ -588,7 +610,6 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
     let mut estimated_input_tokens = 0u64;
     let mut estimated_output_tokens = 0u64;
     let mut pii_findings = 0u32;
-    let mut redacted_lines: Vec<String> = Vec::new();
     let mut any_redacted = false;
 
     for (idx, line) in text.lines().enumerate() {
@@ -604,29 +625,7 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
             ));
         }
 
-        let (working_line, found) = match limits.pii_screening_mode {
-            PiiMode::Off => (trimmed.to_owned(), 0u32),
-            PiiMode::Audit => (trimmed.to_owned(), count_pii_findings(trimmed)),
-            PiiMode::Block => {
-                let n = count_pii_findings(trimmed);
-                if n > 0 {
-                    return Err(format!(
-                        "PII screening blocked batch item on line {line_no} ({n} finding(s))"
-                    ));
-                }
-                (trimmed.to_owned(), 0)
-            }
-            PiiMode::Redact => {
-                let (out, n) = redact_pii_text(trimmed);
-                if n > 0 {
-                    any_redacted = true;
-                }
-                (out, n)
-            }
-        };
-        pii_findings = pii_findings.saturating_add(found);
-
-        let parsed: BatchInputLine = json::parse_str(&working_line)
+        let mut parsed: BatchInputLine = json::parse_str(trimmed)
             .map_err(|e| format!("invalid JSONL item on line {line_no}: {e}"))?;
 
         if parsed.custom_id.trim().is_empty() || parsed.custom_id.len() > 256 {
@@ -666,28 +665,68 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
         if !parsed.body.is_object() {
             return Err(format!("line {line_no}: `body` must be a JSON object"));
         }
-        if primary_model.is_none() {
-            primary_model = parsed
-                .body
-                .get("model")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+        if let Some(m) = parsed.body.get("model").and_then(Value::as_str) {
+            if m.len() > 256 {
+                return Err(format!("line {line_no}: `model` exceeds 256 bytes"));
+            }
+            if primary_model.is_none() && !m.is_empty() {
+                primary_model = Some(m.to_owned());
+            }
         }
 
-        let in_est = ((working_line.len() as u64) / 4).max(1);
-        let out_est = parsed
+        let found = match limits.pii_screening_mode {
+            PiiMode::Off => 0u32,
+            PiiMode::Audit => count_body_pii(&parsed.body),
+            PiiMode::Block => {
+                let n = count_body_pii(&parsed.body);
+                if n > 0 {
+                    return Err(format!(
+                        "PII screening blocked batch item on line {line_no} ({n} finding(s))"
+                    ));
+                }
+                0
+            }
+            PiiMode::Redact => {
+                let n = redact_body_pii(&mut parsed.body);
+                if n > 0 {
+                    any_redacted = true;
+                }
+                n
+            }
+        };
+        pii_findings = pii_findings.saturating_add(found);
+
+        let in_est = ((trimmed.len() as u64) / 4).max(1);
+        let per_choice_out = parsed
             .body
             .get("max_completion_tokens")
-            .or_else(|| parsed.body.get("max_tokens"))
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                parsed
+                    .body
+                    .get("max_output_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+            })
+            .or_else(|| {
+                parsed
+                    .body
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+            })
             .unwrap_or(512);
+        let n_choices = parsed
+            .body
+            .get("n")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 128);
+        let out_est = per_choice_out.saturating_mul(n_choices);
         estimated_input_tokens = estimated_input_tokens.saturating_add(in_est);
         estimated_output_tokens = estimated_output_tokens.saturating_add(out_est);
 
-        if any_redacted {
-            redacted_lines.push(working_line);
-        }
         items.push(parsed);
     }
 
@@ -706,11 +745,23 @@ pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnal
     }
 
     let screened_bytes = if any_redacted {
-        let mut buf = redacted_lines.join("\n").into_bytes();
-        buf.push(b'\n');
-        buf
+        let mut buf = Vec::with_capacity(raw.len());
+        for item in &items {
+            let encoded = json::to_vec(item)
+                .map_err(|_| String::from("failed to serialize redacted batch item"))?;
+            buf.extend_from_slice(&encoded);
+            buf.push(b'\n');
+        }
+        if buf.len() > limits.max_file_bytes {
+            return Err(format!(
+                "redacted batch input file exceeds max_file_bytes ({} > {})",
+                buf.len(),
+                limits.max_file_bytes
+            ));
+        }
+        Some(buf)
     } else {
-        raw.to_vec()
+        None
     };
 
     Ok(BatchJsonlAnalysis {
@@ -738,63 +789,173 @@ pub fn build_conversation_projection(items: &[BatchInputLine]) -> (Vec<u8>, bool
         messages: Vec<ProjMsg>,
     }
 
-    let mut msgs = Vec::new();
-    let mut approx_bytes = 32usize;
-    let mut complete = true;
+    struct ProjBuilder {
+        msgs: Vec<ProjMsg>,
+        approx_bytes: usize,
+        complete: bool,
+        budget_exhausted: bool,
+    }
+
+    impl ProjBuilder {
+        fn push(&mut self, role: String, content: String) -> bool {
+            let add = role.len() + content.len() + 32;
+            if self.approx_bytes + add > MAX_PROJECTION_BYTES {
+                self.complete = false;
+                self.budget_exhausted = true;
+                return false;
+            }
+            self.approx_bytes += add;
+            self.msgs.push(ProjMsg { role, content });
+            true
+        }
+    }
+
+    let mut proj = ProjBuilder {
+        msgs: Vec::new(),
+        approx_bytes: 32,
+        complete: true,
+        budget_exhausted: false,
+    };
 
     for item in items {
-        if let Some(arr) = item.body.get("messages").and_then(|v| v.as_array()) {
+        if let Some(inst) = item.body.get("instructions").and_then(Value::as_str) {
+            if !proj.push(String::from("system"), inst.to_owned()) {
+                break;
+            }
+        }
+
+        if let Some(arr) = item.body.get("messages").and_then(Value::as_array) {
             for m in arr {
                 let role = m
                     .get("role")
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .unwrap_or("user")
                     .to_owned();
                 let content = extract_message_text(m.get("content"));
-                let add = role.len() + content.len() + 32;
-                if approx_bytes + add > MAX_PROJECTION_BYTES {
-                    complete = false;
+                if !proj.push(role, content) {
                     break;
                 }
-                approx_bytes += add;
-                msgs.push(ProjMsg { role, content });
             }
         } else if let Some(input) = item.body.get("input") {
-            let content = extract_message_text(Some(input));
-            let add = content.len() + 40;
-            if approx_bytes + add > MAX_PROJECTION_BYTES {
-                complete = false;
-                break;
+            if let Some(s) = input.as_str() {
+                if !proj.push(String::from("user"), s.to_owned()) {
+                    break;
+                }
+            } else if let Some(arr) = input.as_array() {
+                for el in arr {
+                    if let Some(s) = el.as_str() {
+                        if !proj.push(String::from("user"), s.to_owned()) {
+                            break;
+                        }
+                    } else if let Some(obj) = el.as_object() {
+                        if obj.contains_key("content") {
+                            let role = obj
+                                .get("role")
+                                .and_then(Value::as_str)
+                                .unwrap_or("user")
+                                .to_owned();
+                            let content = extract_message_text(obj.get("content"));
+                            if !proj.push(role, content) {
+                                break;
+                            }
+                        } else {
+                            proj.complete = false;
+                        }
+                    } else {
+                        proj.complete = false;
+                    }
+                }
+            } else {
+                proj.complete = false;
             }
-            approx_bytes += add;
-            msgs.push(ProjMsg {
-                role: String::from("user"),
-                content,
-            });
         } else if let Some(prompt) = item.body.get("prompt") {
-            let content = extract_message_text(Some(prompt));
-            let add = content.len() + 40;
-            if approx_bytes + add > MAX_PROJECTION_BYTES {
-                complete = false;
-                break;
+            if let Some(s) = prompt.as_str() {
+                if !proj.push(String::from("user"), s.to_owned()) {
+                    break;
+                }
+            } else if let Some(arr) = prompt.as_array() {
+                for el in arr {
+                    if let Some(s) = el.as_str() {
+                        if !proj.push(String::from("user"), s.to_owned()) {
+                            break;
+                        }
+                    } else {
+                        proj.complete = false;
+                    }
+                }
+            } else {
+                proj.complete = false;
             }
-            approx_bytes += add;
-            msgs.push(ProjMsg {
-                role: String::from("user"),
-                content,
-            });
         }
-        if !complete {
+
+        if proj.budget_exhausted {
             break;
         }
     }
 
-    let doc = ProjDoc { messages: msgs };
+    let doc = ProjDoc {
+        messages: proj.msgs,
+    };
     let bytes = json::to_vec(&doc).unwrap_or_else(|_| br#"{"messages":[]}"#.to_vec());
     if bytes.len() > MAX_PROJECTION_BYTES {
         return (br#"{"messages":[]}"#.to_vec(), false);
     }
-    (bytes, complete)
+    (bytes, proj.complete)
+}
+
+fn count_item_slots(item: &BatchInputLine) -> usize {
+    let mut slots = 0usize;
+    if item
+        .body
+        .get("instructions")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        slots += 1;
+    }
+    if let Some(arr) = item.body.get("messages").and_then(Value::as_array) {
+        slots += arr.len();
+    } else if let Some(input) = item.body.get("input") {
+        if input.is_string() {
+            slots += 1;
+        } else if let Some(arr) = input.as_array() {
+            for el in arr {
+                if el.is_string()
+                    || el
+                        .as_object()
+                        .is_some_and(|obj| obj.contains_key("content"))
+                {
+                    slots += 1;
+                }
+            }
+        }
+    } else if let Some(prompt) = item.body.get("prompt") {
+        if prompt.is_string() {
+            slots += 1;
+        } else if let Some(arr) = prompt.as_array() {
+            for el in arr {
+                if el.is_string() {
+                    slots += 1;
+                }
+            }
+        }
+    }
+    slots
+}
+
+fn apply_text_to_content_field(val: &mut Value, key: &str, new_text: &str) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(existing) = obj.get(key) {
+        if existing.as_str() == Some(new_text) {
+            return;
+        }
+        if !existing.is_string() && extract_message_text(Some(existing)) == new_text {
+            return;
+        }
+    }
+    obj.insert(String::from(key), Value::String(new_text.to_owned()));
 }
 
 /// Apply a hook's `REWRITE` conversation JSON (`{"messages":[{"role":...,"content":...}]}`) back
@@ -814,64 +975,96 @@ pub fn apply_conversation_rewrite(
 
     let doc: RewriteDoc =
         json::parse(rewrite_json).map_err(|_| String::from("invalid rewrite conversation JSON"))?;
-    let mut cursor = 0usize;
+    let expected_slots: usize = items.iter().map(count_item_slots).sum();
+    if doc.messages.len() != expected_slots {
+        return Err(format!(
+            "rewrite message count mismatch: expected {expected_slots}, got {}",
+            doc.messages.len()
+        ));
+    }
 
+    let mut cursor = 0usize;
     for item in items.iter_mut() {
-        if let Some(arr) = item.body.get("messages").and_then(|v| v.as_array()) {
-            let mut new_msgs = Vec::with_capacity(arr.len());
-            for m in arr {
-                let mut cloned = m.clone();
-                if let Some(rw) = doc.messages.get(cursor) {
-                    cursor += 1;
-                    if let Some(text) = &rw.content {
-                        if let Some(obj) = cloned.as_object_mut() {
-                            obj.insert(
-                                String::from("content"),
-                                json::to_value(text).unwrap_or_default(),
-                            );
+        let Some(body_obj) = item.body.as_object_mut() else {
+            continue;
+        };
+        if let Some(inst_val) = body_obj.get_mut("instructions") {
+            if inst_val.is_string() {
+                let rw = &doc.messages[cursor];
+                cursor += 1;
+                if let Some(text) = &rw.content {
+                    if inst_val.as_str() != Some(text.as_str()) {
+                        *inst_val = Value::String(text.clone());
+                    }
+                }
+            }
+        }
+        if let Some(msgs_arr) = body_obj.get_mut("messages").and_then(Value::as_array_mut) {
+            for m in msgs_arr.iter_mut() {
+                let rw = &doc.messages[cursor];
+                cursor += 1;
+                if let Some(text) = &rw.content {
+                    apply_text_to_content_field(m, "content", text);
+                }
+            }
+        } else if let Some(input_val) = body_obj.get_mut("input") {
+            if input_val.is_string() {
+                let rw = &doc.messages[cursor];
+                cursor += 1;
+                if let Some(text) = &rw.content {
+                    if input_val.as_str() != Some(text.as_str()) {
+                        *input_val = Value::String(text.clone());
+                    }
+                }
+            } else if let Some(arr) = input_val.as_array_mut() {
+                for el in arr.iter_mut() {
+                    if el.is_string() {
+                        let rw = &doc.messages[cursor];
+                        cursor += 1;
+                        if let Some(text) = &rw.content {
+                            if el.as_str() != Some(text.as_str()) {
+                                *el = Value::String(text.clone());
+                            }
+                        }
+                    } else if el.as_object().is_some_and(|o| o.contains_key("content")) {
+                        let rw = &doc.messages[cursor];
+                        cursor += 1;
+                        if let Some(text) = &rw.content {
+                            apply_text_to_content_field(el, "content", text);
                         }
                     }
                 }
-                new_msgs.push(cloned);
             }
-            if let Some(obj) = item.body.as_object_mut() {
-                obj.insert(
-                    String::from("messages"),
-                    json::to_value(&new_msgs).unwrap_or_default(),
-                );
-            }
-        } else if item.body.get("input").is_some() {
-            if let Some(rw) = doc.messages.get(cursor) {
+        } else if let Some(prompt_val) = body_obj.get_mut("prompt") {
+            if prompt_val.is_string() {
+                let rw = &doc.messages[cursor];
                 cursor += 1;
                 if let Some(text) = &rw.content {
-                    if let Some(obj) = item.body.as_object_mut() {
-                        obj.insert(
-                            String::from("input"),
-                            json::to_value(text).unwrap_or_default(),
-                        );
+                    if prompt_val.as_str() != Some(text.as_str()) {
+                        *prompt_val = Value::String(text.clone());
                     }
                 }
-            }
-        } else if item.body.get("prompt").is_some() {
-            if let Some(rw) = doc.messages.get(cursor) {
-                cursor += 1;
-                if let Some(text) = &rw.content {
-                    if let Some(obj) = item.body.as_object_mut() {
-                        obj.insert(
-                            String::from("prompt"),
-                            json::to_value(text).unwrap_or_default(),
-                        );
+            } else if let Some(arr) = prompt_val.as_array_mut() {
+                for el in arr.iter_mut() {
+                    if el.is_string() {
+                        let rw = &doc.messages[cursor];
+                        cursor += 1;
+                        if let Some(text) = &rw.content {
+                            if el.as_str() != Some(text.as_str()) {
+                                *el = Value::String(text.clone());
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len().saturating_mul(256));
     for item in items.iter() {
-        let line = json::to_vec(item)
+        let encoded = json::to_vec(item)
             .map_err(|_| String::from("failed to serialize rewritten batch item"))?;
-        out.extend_from_slice(&line);
+        out.extend_from_slice(&encoded);
         out.push(b'\n');
     }
     Ok(out)
@@ -906,14 +1099,94 @@ pub fn extract_message_text(val: Option<&Value>) -> String {
     String::new()
 }
 
-/// Count deterministic PII findings (US SSN, email address, AWS AKIA key, OpenAI `sk-` key, Luhn PAN).
-#[must_use]
-fn count_pii_findings(text: &str) -> u32 {
-    let (_, n) = redact_pii_text(text);
-    n
+fn count_body_pii(body: &Value) -> u32 {
+    let Some(obj) = body.as_object() else {
+        return 0;
+    };
+    let mut total = 0u32;
+    for (k, v) in obj {
+        if k == "model" {
+            continue;
+        }
+        total = total.saturating_add(count_value_pii(v));
+    }
+    total
 }
 
-/// Redact deterministic PII patterns in `text` without altering JSON structure.
+fn count_value_pii(val: &Value) -> u32 {
+    match val {
+        Value::String(s) => count_pii_findings(s),
+        Value::Array(arr) => arr
+            .iter()
+            .fold(0u32, |acc, v| acc.saturating_add(count_value_pii(v))),
+        Value::Object(obj) => obj
+            .values()
+            .fold(0u32, |acc, v| acc.saturating_add(count_value_pii(v))),
+        _ => 0,
+    }
+}
+
+fn redact_body_pii(body: &mut Value) -> u32 {
+    let Some(obj) = body.as_object_mut() else {
+        return 0;
+    };
+    let mut total = 0u32;
+    for (k, v) in obj.iter_mut() {
+        if k == "model" {
+            continue;
+        }
+        total = total.saturating_add(redact_value_pii(v));
+    }
+    total
+}
+
+fn redact_value_pii(val: &mut Value) -> u32 {
+    match val {
+        Value::String(s) => {
+            if count_pii_findings(s) == 0 {
+                return 0;
+            }
+            let (redacted, n) = redact_pii_text(s);
+            if n > 0 {
+                *s = redacted;
+            }
+            n
+        }
+        Value::Array(arr) => arr
+            .iter_mut()
+            .fold(0u32, |acc, v| acc.saturating_add(redact_value_pii(v))),
+        Value::Object(obj) => obj
+            .values_mut()
+            .fold(0u32, |acc, v| acc.saturating_add(redact_value_pii(v))),
+        _ => 0,
+    }
+}
+
+/// Zero-allocation scanner returning the number of PII findings in `text`.
+#[must_use]
+fn count_pii_findings(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut findings = 0u32;
+
+    while i < bytes.len() {
+        if let Some((_, end)) = next_pii_match(bytes, i) {
+            findings = findings.saturating_add(1);
+            i = end;
+            continue;
+        }
+        if bytes[i] < 0x80 {
+            i += 1;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+    }
+
+    findings
+}
+
+/// Redact deterministic PII patterns in `text`.
 /// Returns `(redacted_text, finding_count)`.
 #[must_use]
 fn redact_pii_text(text: &str) -> (String, u32) {
@@ -923,65 +1196,11 @@ fn redact_pii_text(text: &str) -> (String, u32) {
     let mut findings = 0u32;
 
     while i < bytes.len() {
-        // US SSN: NNN-NN-NNNN bounded by non-digits.
-        if i + 11 <= bytes.len()
-            && is_ssn_at(bytes, i)
-            && (i == 0 || !bytes[i - 1].is_ascii_digit())
-            && (i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit())
-        {
-            out.push_str("[REDACTED:SSN]");
-            i += 11;
+        if let Some((tag, end)) = next_pii_match(bytes, i) {
+            out.push_str(tag);
+            i = end;
             findings = findings.saturating_add(1);
             continue;
-        }
-
-        // OpenAI-style secret key (`sk-...` of length >= 20).
-        if bytes[i..].starts_with(b"sk-") && (i == 0 || !is_token_char(bytes[i - 1])) {
-            let mut end = i + 3;
-            while end < bytes.len() && is_token_char(bytes[end]) {
-                end += 1;
-            }
-            if end - i >= 20 {
-                out.push_str("[REDACTED:API_KEY]");
-                i = end;
-                findings = findings.saturating_add(1);
-                continue;
-            }
-        }
-
-        // AWS access key (`AKIA` + 16 uppercase alphanumeric chars).
-        if i + 20 <= bytes.len()
-            && bytes[i..i + 4] == *b"AKIA"
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            && bytes[i + 4..i + 20]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && (i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric())
-        {
-            out.push_str("[REDACTED:AWS_KEY]");
-            i += 20;
-            findings = findings.saturating_add(1);
-            continue;
-        }
-
-        // Luhn-validated 16-digit PAN (contiguous or 4x4 with '-' or ' ').
-        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
-            if let Some(end) = match_luhn_pan_at(bytes, i) {
-                out.push_str("[REDACTED:PAN]");
-                i = end;
-                findings = findings.saturating_add(1);
-                continue;
-            }
-        }
-
-        // Email address (`local@domain.tld`).
-        if is_email_local(bytes[i]) && (i == 0 || !is_email_local(bytes[i - 1])) {
-            if let Some(end) = match_email_at(bytes, i) {
-                out.push_str("[REDACTED:EMAIL]");
-                i = end;
-                findings = findings.saturating_add(1);
-                continue;
-            }
         }
 
         // Advance one UTF-8 character safely.
@@ -991,6 +1210,56 @@ fn redact_pii_text(text: &str) -> (String, u32) {
     }
 
     (out, findings)
+}
+
+fn next_pii_match(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
+    // US SSN: NNN-NN-NNNN bounded by non-digits.
+    if i + 11 <= bytes.len()
+        && is_ssn_at(bytes, i)
+        && (i == 0 || !bytes[i - 1].is_ascii_digit())
+        && (i + 11 == bytes.len() || !bytes[i + 11].is_ascii_digit())
+    {
+        return Some(("[REDACTED:SSN]", i + 11));
+    }
+
+    // OpenAI-style secret key (`sk-...` of length >= 20).
+    if bytes[i..].starts_with(b"sk-") && (i == 0 || !is_token_char(bytes[i - 1])) {
+        let mut end = i + 3;
+        while end < bytes.len() && is_token_char(bytes[end]) {
+            end += 1;
+        }
+        if end - i >= 20 {
+            return Some(("[REDACTED:API_KEY]", end));
+        }
+    }
+
+    // AWS access key (`AKIA` + 16 uppercase alphanumeric chars).
+    if i + 20 <= bytes.len()
+        && bytes[i..i + 4] == *b"AKIA"
+        && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        && bytes[i + 4..i + 20]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && (i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric())
+    {
+        return Some(("[REDACTED:AWS_KEY]", i + 20));
+    }
+
+    // Luhn-validated 16-digit PAN (contiguous or 4x4 with '-' or ' ').
+    if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
+        if let Some(end) = match_luhn_pan_at(bytes, i) {
+            return Some(("[REDACTED:PAN]", end));
+        }
+    }
+
+    // Email address (`local@domain.tld`).
+    if is_email_local(bytes[i]) && (i == 0 || !is_email_local(bytes[i - 1])) {
+        if let Some(end) = match_email_at(bytes, i) {
+            return Some(("[REDACTED:EMAIL]", end));
+        }
+    }
+
+    None
 }
 
 fn is_ssn_at(b: &[u8], i: usize) -> bool {
@@ -1033,19 +1302,26 @@ fn match_email_at(b: &[u8], start: usize) -> Option<usize> {
     while i < b.len() && is_email_domain(b[i]) {
         i += 1;
     }
-    let domain = &b[dom_start..i];
-    let dot = domain.iter().rposition(|&c| c == b'.')?;
-    if dot == 0 || domain.len() - dot - 1 < 2 {
+    let mut trimmed_domain = &b[dom_start..i];
+    while let Some(&last) = trimmed_domain.last() {
+        if last == b'.' || last == b'-' {
+            trimmed_domain = &trimmed_domain[..trimmed_domain.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let dot = trimmed_domain.iter().rposition(|&c| c == b'.')?;
+    if dot == 0 || trimmed_domain.len() - dot - 1 < 2 {
         return None;
     }
-    let tld = &domain[dot + 1..];
+    let tld = &trimmed_domain[dot + 1..];
     if !tld.iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
     if at - start < 1 {
         return None;
     }
-    Some(i)
+    Some(dom_start + trimmed_domain.len())
 }
 
 fn match_luhn_pan_at(b: &[u8], start: usize) -> Option<usize> {
@@ -1084,7 +1360,7 @@ fn match_luhn_pan_at(b: &[u8], start: usize) -> Option<usize> {
     sum.is_multiple_of(10).then_some(i)
 }
 
-/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into Unix epoch seconds.
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into Unix epoch seconds.
 #[must_use]
 pub fn parse_rfc3339_to_unix(s: &str) -> Option<u64> {
     let bytes = s.as_bytes();
@@ -1094,36 +1370,145 @@ pub fn parse_rfc3339_to_unix(s: &str) -> Option<u64> {
     if !matches!(bytes[10], b'T' | b't' | b' ') || bytes[13] != b':' || bytes[16] != b':' {
         return None;
     }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || !bytes[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
     let year: i64 = s.get(0..4)?.parse().ok()?;
     let month: u32 = s.get(5..7)?.parse().ok()?;
     let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let min: u32 = s.get(14..16)?.parse().ok()?;
+    let sec: u32 = s.get(17..19)?.parse().ok()?;
     let max_day = days_in_month(year, month)?;
     if day < 1 || day > max_day || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
+
+    let mut rest = s.get(19..)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6 {
+        let rb = rest.as_bytes();
+        let sign: i64 = match rb[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        if rb[3] != b':'
+            || !rb[1..3].iter().all(u8::is_ascii_digit)
+            || !rb[4..6].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let off_h: i64 = rest[1..3].parse().ok()?;
+        let off_m: i64 = rest[4..6].parse().ok()?;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        sign * (off_h * 3600 + off_m * 60)
+    } else {
+        return None;
+    };
+
     let days = days_from_civil(year, month, day);
-    let total = days
+    let local_secs = days
         .checked_mul(SECS_PER_DAY)?
-        .checked_add(hour * 3600 + min * 60 + sec)?;
-    u64::try_from(total).ok()
+        .checked_add(i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec))?;
+    let utc_secs = local_secs.checked_sub(offset_secs)?;
+    u64::try_from(utc_secs).ok()
+}
+
+fn find_boundary_line(body: &[u8], delim: &[u8], from: usize, is_first: bool) -> Option<usize> {
+    let mut pos = from;
+    while pos < body.len() {
+        let rel = find_subslice(&body[pos..], delim)?;
+        let cand = pos + rel;
+        let preceded_ok = if cand == 0 {
+            is_first
+        } else {
+            body[cand - 1] == b'\n'
+        };
+        let after = cand + delim.len();
+        let followed_ok = body.get(after..after + 2) == Some(b"\r\n")
+            || body.get(after) == Some(&b'\n')
+            || body.get(after..after + 2) == Some(b"--");
+        if preceded_ok && followed_ok {
+            return Some(cand);
+        }
+        pos = cand + 1;
+    }
+    None
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    if needle.len() == 1 {
+        let b = needle[0];
+        return haystack.iter().position(|&x| x == b);
+    }
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < needle.len() {
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    let mut hi = 0usize;
+    let mut ni = 0usize;
+    while hi < haystack.len() {
+        if haystack[hi] == needle[ni] {
+            hi += 1;
+            ni += 1;
+            if ni == needle.len() {
+                return Some(hi - ni);
+            }
+        } else if ni != 0 {
+            ni = lps[ni - 1];
+        } else {
+            hi += 1;
+        }
+    }
+    None
 }
 
 fn split_headers_body(part: &[u8]) -> Option<(&[u8], &[u8])> {
-    if let Some(pos) = find_subslice(part, b"\r\n\r\n") {
-        return Some((&part[..pos], &part[pos + 4..]));
-    }
-    if let Some(pos) = find_subslice(part, b"\n\n") {
-        return Some((&part[..pos], &part[pos + 2..]));
-    }
-    None
+    let crlf = find_subslice(part, b"\r\n\r\n").map(|p| (p, 4usize));
+    let lf = find_subslice(part, b"\n\n").map(|p| (p, 2usize));
+    let (pos, sep_len) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((&part[..pos], &part[pos + sep_len..]))
 }
