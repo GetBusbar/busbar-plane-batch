@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use busbar_plane_batch::settings::PROVIDER_SCHEMA;
 use busbar_plane_batch::translate::{
     translate_anthropic_results_jsonl, translate_batch_response, translate_gemini_results_jsonl,
     translate_openai_jsonl_to_gemini_jsonl, BatchResponseCtx,
@@ -426,4 +427,49 @@ fn r3_red_create_batch_request_validates_output_expires_after() {
             .is_err(),
         "invalid output_expires_after must fail CreateBatchRequest schema"
     );
+}
+
+#[test]
+fn r3_cov_provider_schema_constraints_and_anthropic_terminal_error_lines() {
+    let provider_schema =
+        SchemaCheck::new(PROVIDER_SCHEMA.as_bytes()).expect("compile PROVIDER_SCHEMA");
+    provider_schema
+        .validate(
+            br#"{"anthropic_version":"2023-06-01","gemini_api_version":"v1beta","s3_input_prefix":"s3://bkt/in","s3_output_prefix":"s3://bkt/out","bedrock_role_arn":"arn:aws:iam::123456789012:role/BatchRole","batch_discount_percent":50}"#,
+        )
+        .expect("valid provider options must satisfy PROVIDER_SCHEMA");
+    assert!(provider_schema
+        .validate(br#"{"anthropic_version":"2023\n06"}"#)
+        .is_err());
+    assert!(provider_schema
+        .validate(br#"{"gemini_api_version":"v1beta/../admin"}"#)
+        .is_err());
+    assert!(provider_schema
+        .validate(br#"{"gemini_api_version":"."}"#)
+        .is_err());
+    assert!(provider_schema
+        .validate(br#"{"s3_output_prefix":"http://not-s3/out"}"#)
+        .is_err());
+
+    let output_line_schema = compile_def("BatchRequestOutput");
+    let anth_err_lines = concat!(
+        r#"{"custom_id":"c1","result":{"type":"canceled"}}"#,
+        "\n",
+        r#"{"custom_id":"e1","result":{"type":"expired"}}"#,
+        "\n"
+    );
+    let (ok_jsonl, err_jsonl, _) =
+        translate_anthropic_results_jsonl(anth_err_lines.as_bytes(), "claude-sonnet-4-20250514")
+            .expect("translate canceled/expired lines");
+    assert!(ok_jsonl.is_empty());
+    let lines: Vec<&str> = std::str::from_utf8(&err_jsonl)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        output_line_schema
+            .validate(line.as_bytes())
+            .expect("canceled/expired Anthropic line must match BatchRequestOutput schema");
+    }
 }
