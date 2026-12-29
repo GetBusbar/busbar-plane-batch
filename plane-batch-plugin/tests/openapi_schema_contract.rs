@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Third-party OpenAI OpenAPI 3.1 schema contract tests (`openai/openai-openapi` pinned at
+//! `62d7cac5fbb5ed2cc44ebe113812ed4b490a18a4`), validated in-process with
+//! `busbar_plugin_sdk::json::SchemaCheck`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use busbar_plane_batch::translate::{
+    translate_anthropic_results_jsonl, translate_batch_response, BatchResponseCtx,
+};
+use busbar_plane_batch::wire::{
+    error_body, Batch, BatchRequestCounts, BatchStatus, BatchUsage, DeleteFileResponse,
+    InputTokensDetails, ListBatchesResponse, ListFilesResponse, OpenAIFile, OutputTokensDetails,
+};
+use busbar_plugin_sdk::json::{self, SchemaCheck, Value};
+
+const PINNED_SPEC: &[u8] =
+    include_bytes!("../../testing/conformance/spec/openai-batch-files-openapi.json");
+
+fn compile_def(def_name: &str) -> SchemaCheck {
+    let root: Value = json::parse(PINNED_SPEC).expect("valid pinned OpenAPI JSON Schema");
+    assert_eq!(
+        root.get("x-source-commit").and_then(Value::as_str),
+        Some("62d7cac5fbb5ed2cc44ebe113812ed4b490a18a4")
+    );
+    let defs = root.get("$defs").expect("$defs present");
+    let wrapper = json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": defs,
+        "$ref": format!("#/$defs/{def_name}"),
+    });
+    let bytes = json::to_vec(&wrapper).expect("encode schema wrapper");
+    SchemaCheck::new(&bytes).unwrap_or_else(|e| panic!("compile schema {def_name}: {e}"))
+}
+
+#[test]
+fn all_emitted_openai_file_and_batch_payloads_conform_to_official_openapi_schema() {
+    let file_schema = compile_def("OpenAIFile");
+    let list_files_schema = compile_def("ListFilesResponse");
+    let delete_file_schema = compile_def("DeleteFileResponse");
+    let batch_schema = compile_def("Batch");
+    let list_batches_schema = compile_def("ListBatchesResponse");
+    let output_line_schema = compile_def("BatchRequestOutput");
+    let error_schema = compile_def("ErrorResponse");
+
+    let file = OpenAIFile {
+        id: String::from("file-batch-001"),
+        object: String::from("file"),
+        bytes: Some(256),
+        created_at: 1767000000,
+        expires_at: Some(1769592000),
+        filename: String::from("prompts.jsonl"),
+        purpose: String::from("batch"),
+        status: String::from("processed"),
+        status_details: None,
+    };
+    file_schema
+        .validate(&json::to_vec(&file).expect("json"))
+        .expect("OpenAIFile must match official OpenAPI schema");
+
+    let list_files = ListFilesResponse {
+        object: String::from("list"),
+        data: vec![file],
+        first_id: String::from("file-batch-001"),
+        last_id: String::from("file-batch-001"),
+        has_more: false,
+    };
+    list_files_schema
+        .validate(&json::to_vec(&list_files).expect("json"))
+        .expect("ListFilesResponse must match official OpenAPI schema");
+
+    let deleted = DeleteFileResponse {
+        id: String::from("file-batch-001"),
+        object: String::from("file"),
+        deleted: true,
+    };
+    delete_file_schema
+        .validate(&json::to_vec(&deleted).expect("json"))
+        .expect("DeleteFileResponse must match official OpenAPI schema");
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert(String::from("env"), String::from("staging"));
+    let batch = Batch {
+        id: String::from("batch_001"),
+        object: String::from("batch"),
+        endpoint: String::from("/v1/chat/completions"),
+        model: Some(String::from("gpt-4o-mini")),
+        errors: None,
+        input_file_id: String::from("file-batch-001"),
+        completion_window: String::from("24h"),
+        status: BatchStatus::Completed,
+        output_file_id: Some(String::from("file-out-001")),
+        error_file_id: None,
+        created_at: 1767000010,
+        in_progress_at: Some(1767000015),
+        expires_at: Some(1767086410),
+        finalizing_at: Some(1767000090),
+        completed_at: Some(1767000100),
+        failed_at: None,
+        expired_at: None,
+        cancelling_at: None,
+        cancelled_at: None,
+        request_counts: BatchRequestCounts {
+            total: 2,
+            completed: 2,
+            failed: 0,
+        },
+        usage: Some(BatchUsage {
+            input_tokens: 120,
+            input_tokens_details: InputTokensDetails { cached_tokens: 20 },
+            output_tokens: 45,
+            output_tokens_details: OutputTokensDetails {
+                reasoning_tokens: 0,
+            },
+            total_tokens: 165,
+        }),
+        metadata: Some(metadata),
+    };
+    batch_schema
+        .validate(&json::to_vec(&batch).expect("json"))
+        .expect("Batch must match official OpenAPI schema");
+
+    let list_batches = ListBatchesResponse {
+        object: String::from("list"),
+        data: vec![batch],
+        first_id: Some(String::from("batch_001")),
+        last_id: Some(String::from("batch_001")),
+        has_more: false,
+    };
+    list_batches_schema
+        .validate(&json::to_vec(&list_batches).expect("json"))
+        .expect("ListBatchesResponse must match official OpenAPI schema");
+
+    // Cross-provider translated Batch objects (Anthropic, Gemini, Bedrock) must also satisfy OpenAI Batch schema.
+    for (proto, raw) in [
+        (
+            "anthropic",
+            &br#"{"id":"msgbatch_1","processing_status":"ended","request_counts":{"processing":0,"succeeded":2,"errored":1,"canceled":0,"expired":0},"created_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-29T00:00:00Z","ended_at":"2026-12-28T01:00:00Z"}"#[..],
+        ),
+        (
+            "gemini",
+            &br#"{"name":"batches/gem1","metadata":{"state":"JOB_STATE_RUNNING","createTime":"2026-12-28T00:00:00Z","batchStats":{"requestCount":"5","successfulRequestCount":"2","failedRequestCount":"0"}}}"#[..],
+        ),
+        (
+            "bedrock",
+            &br#"{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/x","status":"Completed","modelId":"anthropic.claude-3-5-sonnet-20241022-v2:0","submitTime":"2026-12-28T00:00:00Z","endTime":"2026-12-28T01:30:00Z"}"#[..],
+        ),
+    ] {
+        let tr = translate_batch_response(
+            proto,
+            &BatchResponseCtx {
+                busbar_batch_id: "batch_xprov_1",
+                input_file_id: "file-1",
+                endpoint: "/v1/chat/completions",
+                model: Some("test-model"),
+                completion_window: "24h",
+                metadata: None,
+                now_s: 1767000000,
+            },
+            raw,
+        )
+        .unwrap_or_else(|e| panic!("translate {proto}: {e}"));
+        batch_schema
+            .validate(&json::to_vec(&tr.batch).expect("json"))
+            .unwrap_or_else(|e| panic!("translated {proto} Batch failed OpenAPI schema: {e}"));
+    }
+
+    // Translated Anthropic results JSONL must satisfy OpenAI BatchRequestOutput schema.
+    let anth_results = concat!(
+        r#"{"custom_id":"req-ok","result":{"type":"succeeded","message":{"id":"msg_1","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":4}}}}"#,
+        "\n",
+        r#"{"custom_id":"req-err","result":{"type":"errored","error":{"type":"error","error":{"type":"invalid_request_error","message":"bad input"}}}}"#,
+        "\n"
+    );
+    let (ok_jsonl, err_jsonl, usage) =
+        translate_anthropic_results_jsonl(anth_results.as_bytes(), "claude-sonnet-4-20250514")
+            .expect("translate results");
+    assert_eq!(usage.input_tokens, 10);
+    assert_eq!(usage.output_tokens, 4);
+    for line in std::str::from_utf8(&ok_jsonl)
+        .expect("utf8")
+        .lines()
+        .chain(std::str::from_utf8(&err_jsonl).expect("utf8").lines())
+    {
+        output_line_schema
+            .validate(line.as_bytes())
+            .unwrap_or_else(|e| panic!("translated output line failed BatchRequestOutput: {e}"));
+    }
+
+    // Error envelope must satisfy official OpenAI ErrorResponse schema.
+    let err_bytes = error_body(
+        "No batch found with that ID",
+        "invalid_request_error",
+        Some("batch_id"),
+        Some("batch_not_found"),
+    );
+    error_schema
+        .validate(&err_bytes)
+        .expect("ErrorResponse must match official OpenAPI schema");
+
+    // Negative controls: malformed payloads MUST be rejected.
+    assert!(batch_schema
+        .validate(br#"{"id":"b1","object":"batch","endpoint":"/v1/chat/completions","input_file_id":"f1","completion_window":"24h","status":"bogus","created_at":1,"request_counts":{"total":1,"completed":0,"failed":0}}"#)
+        .is_err());
+    assert!(file_schema
+        .validate(br#"{"id":"f1","object":"not_a_file","bytes":1,"created_at":1,"filename":"a.jsonl","purpose":"batch","status":"processed"}"#)
+        .is_err());
+    assert!(error_schema
+        .validate(br#"{"error":{"message":"missing type and code"}}"#)
+        .is_err());
+}
