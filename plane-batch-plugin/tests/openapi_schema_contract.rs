@@ -10,11 +10,13 @@
 use std::collections::BTreeMap;
 
 use busbar_plane_batch::translate::{
-    translate_anthropic_results_jsonl, translate_batch_response, BatchResponseCtx,
+    translate_anthropic_results_jsonl, translate_batch_response, translate_gemini_results_jsonl,
+    translate_openai_jsonl_to_gemini_jsonl, BatchResponseCtx,
 };
 use busbar_plane_batch::wire::{
-    error_body, Batch, BatchRequestCounts, BatchStatus, BatchUsage, DeleteFileResponse,
-    InputTokensDetails, ListBatchesResponse, ListFilesResponse, OpenAIFile, OutputTokensDetails,
+    error_body, Batch, BatchOutputLine, BatchRequestCounts, BatchStatus, BatchUsage,
+    DeleteFileResponse, InputTokensDetails, ListBatchesResponse, ListFilesResponse, OpenAIFile,
+    OutputTokensDetails,
 };
 use busbar_plugin_sdk::json::{self, SchemaCheck, Value};
 
@@ -181,11 +183,27 @@ fn all_emitted_openai_file_and_batch_payloads_conform_to_official_openapi_schema
             .expect("translate results");
     assert_eq!(usage.input_tokens, 10);
     assert_eq!(usage.output_tokens, 4);
-    for line in std::str::from_utf8(&ok_jsonl)
+    let ok_lines: Vec<&str> = std::str::from_utf8(&ok_jsonl)
         .expect("utf8")
         .lines()
-        .chain(std::str::from_utf8(&err_jsonl).expect("utf8").lines())
-    {
+        .collect();
+    let err_lines: Vec<&str> = std::str::from_utf8(&err_jsonl)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(ok_lines.len(), 1);
+    assert_eq!(err_lines.len(), 1);
+    let ok_parsed: BatchOutputLine =
+        json::parse_str(ok_lines[0]).expect("parse BatchOutputLine ok");
+    assert_eq!(ok_parsed.custom_id, "req-ok");
+    assert!(ok_parsed.response.is_some());
+    assert!(ok_parsed.error.is_none());
+    let err_parsed: BatchOutputLine =
+        json::parse_str(err_lines[0]).expect("parse BatchOutputLine err");
+    assert_eq!(err_parsed.custom_id, "req-err");
+    assert!(err_parsed.response.is_none());
+    assert!(err_parsed.error.is_some());
+    for line in ok_lines.into_iter().chain(err_lines) {
         output_line_schema
             .validate(line.as_bytes())
             .unwrap_or_else(|e| panic!("translated output line failed BatchRequestOutput: {e}"));
@@ -226,7 +244,9 @@ fn all_emitted_openai_file_and_batch_payloads_conform_to_official_openapi_schema
     assert_eq!(usage_c.input_tokens, 50);
     assert_eq!(usage_c.input_tokens_details.cached_tokens, 40);
     assert_eq!(usage_c.total_tokens, 55);
-    for line in std::str::from_utf8(&ok_c).expect("utf8").lines() {
+    let ok_c_lines: Vec<&str> = std::str::from_utf8(&ok_c).expect("utf8").lines().collect();
+    assert_eq!(ok_c_lines.len(), 1);
+    for line in ok_c_lines {
         output_line_schema
             .validate(line.as_bytes())
             .expect("cached Anthropic output line must match BatchRequestOutput");
@@ -325,4 +345,67 @@ fn r2_anthropic_results_created_tool_use_and_cache_write_contract() {
             .and_then(Value::as_str),
         Some("get_weather")
     );
+}
+
+#[test]
+fn r2_gemini_jsonl_input_and_results_contract() {
+    let output_line_schema = compile_def("BatchRequestOutput");
+    let oai_jsonl = concat!(
+        r#"{"custom_id":"g1","method":"POST","url":"/v1/chat/completions","body":{"model":"gemini-2.5-pro","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]}}"#,
+        "\n"
+    );
+    let gem_in = translate_openai_jsonl_to_gemini_jsonl(oai_jsonl.as_bytes())
+        .expect("translate openai jsonl to gemini");
+    let gem_in_lines: Vec<&str> = std::str::from_utf8(&gem_in)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(gem_in_lines.len(), 1);
+    let gem_req: Value = json::parse_str(gem_in_lines[0]).expect("parse gemini req line");
+    assert_eq!(gem_req.get("key").and_then(Value::as_str), Some("g1"));
+    assert!(gem_req
+        .get("request")
+        .and_then(|r| r.get("system_instruction"))
+        .is_some());
+
+    let gem_results = concat!(
+        r#"{"key":"g-ok","response":{"responseId":"r1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"parts":[{"text":"World"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4,"thoughtsTokenCount":2,"cachedContentTokenCount":3}}}"#,
+        "\n",
+        r#"{"key":"g-err","status":{"code":3,"message":"invalid argument"}}"#,
+        "\n"
+    );
+    let (ok_jsonl, err_jsonl, usage) =
+        translate_gemini_results_jsonl(gem_results.as_bytes(), "gemini-2.5-pro")
+            .expect("translate gemini results");
+    assert_eq!(usage.input_tokens, 8);
+    assert_eq!(usage.input_tokens_details.cached_tokens, 3);
+    assert_eq!(usage.output_tokens, 6);
+    assert_eq!(usage.output_tokens_details.reasoning_tokens, 2);
+    assert_eq!(usage.total_tokens, 14);
+
+    let ok_lines: Vec<&str> = std::str::from_utf8(&ok_jsonl)
+        .expect("utf8")
+        .lines()
+        .collect();
+    let err_lines: Vec<&str> = std::str::from_utf8(&err_jsonl)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(ok_lines.len(), 1);
+    assert_eq!(err_lines.len(), 1);
+    let ok_parsed: BatchOutputLine =
+        json::parse_str(ok_lines[0]).expect("parse BatchOutputLine ok");
+    assert_eq!(ok_parsed.custom_id, "g-ok");
+    assert!(ok_parsed.response.is_some());
+    assert!(ok_parsed.error.is_none());
+    let err_parsed: BatchOutputLine =
+        json::parse_str(err_lines[0]).expect("parse BatchOutputLine err");
+    assert_eq!(err_parsed.custom_id, "g-err");
+    assert!(err_parsed.response.is_none());
+    assert!(err_parsed.error.is_some());
+    for line in ok_lines.into_iter().chain(err_lines) {
+        output_line_schema
+            .validate(line.as_bytes())
+            .expect("translated Gemini line must match BatchRequestOutput schema");
+    }
 }
