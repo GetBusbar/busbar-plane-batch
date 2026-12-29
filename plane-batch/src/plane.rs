@@ -18,6 +18,7 @@ use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::plane;
 use busbar_plugin_sdk::typed::plane::{
     Answer as Rec, Answers, Body, Items, Out, Piece, Plane, Req, Res, Sink, Staged, Target, MICROS,
+    PRED_PRESENT, REC_CALLER,
 };
 use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Plugin};
 
@@ -29,18 +30,20 @@ use crate::state::{
     FILE_KEY_PREFIX, INLINE_CHUNK_BYTES,
 };
 use crate::translate::{
-    is_safe_path_id, is_safe_resource_ref, join_path, translate_anthropic_results_projection,
-    translate_batch_response, translate_cancel_batch, translate_create_batch,
-    translate_gemini_results_projection, translate_get_batch,
-    translate_openai_jsonl_to_gemini_jsonl, BatchResponseCtx, CreateBatchInput, TranslateError,
-    PROTOCOLS,
+    aggregate_anthropic_results_usage, is_safe_gemini_resource, is_safe_path_id, join_path,
+    translate_anthropic_results_projection, translate_batch_response, translate_cancel_batch,
+    translate_create_batch_bounded, translate_gemini_results_projection, translate_get_batch,
+    translate_openai_items_to_gemini_jsonl_bounded, translate_openai_jsonl_to_gemini_jsonl_bounded,
+    truncate_utf8, BatchResponseCtx, CreateBatchInput, GeminiTranslateError, Protocol,
+    ResultsError, ResultsLimits, TranslateError, PROTOCOLS,
 };
 use crate::wire::{
-    analyze_batch_jsonl_opts, apply_conversation_rewrite, build_conversation_projection,
-    encode_multipart_framing, error_body, parse_file_upload, screen_metadata_pii, BatchInputLine,
-    BatchRequestCounts, BatchStatus, BatchUsage, CreateBatchRequest, DeleteFileResponse,
-    ErrorResponse, ListBatchesResponse, ListFilesResponse, OpenAIFile, UploadedFile,
-    MAX_PROJECTION_BYTES,
+    analyze_batch_jsonl_typed, apply_conversation_rewrite, build_conversation_projection,
+    count_pii_findings, encode_multipart_framing, error_body, parse_file_upload,
+    redact_pii_text_if_needed, screen_metadata_pii, BatchInputLine, BatchRequestCounts,
+    BatchStatus, BatchUsage, CreateBatchRequest, DeleteFileResponse, ErrorResponse, JsonlError,
+    ListBatchesResponse, ListFilesResponse, OpenAIFile, UploadedFile, MAX_PROJECTION_BYTES,
+    MIN_EXPIRES_AFTER_SECS,
 };
 
 /// Root configuration section owned by this plane (`D_ROOT_TERM`).
@@ -135,6 +138,7 @@ const METRIC_WORDS: &[(&str, &str)] = &[
 ];
 
 const CHECK_WORK_OPEN: u32 = 1;
+const CHECK_FILE_UPDATE: u32 = 2;
 const RETAIN_MAX: u64 = 10_000;
 const CONTENT_TYPE_JSON: &[u8] = b"application/json";
 const CONTENT_TYPE_NDJSON: &[u8] = b"application/x-ndjson";
@@ -164,28 +168,29 @@ pub struct Session {
     phase: Phase,
     upload: Option<UploadedFile>,
     items: Vec<BatchInputLine>,
+    items_suffix_offset: usize,
     upload_primary_model: Option<String>,
     upload_endpoint: Option<String>,
     upload_item_count: u64,
     upload_est_in: u64,
     upload_est_out: u64,
     upload_pii_findings: u32,
-    upload_sha256_hex: String,
     create_req: Option<CreateBatchRequest>,
     file_rec: Option<FileRecord>,
     batch_rec: Option<BatchRecord>,
-    staged_chunks: BTreeMap<Vec<u8>, Vec<u8>>,
+    sync_file_settled: bool,
     work_ref: Option<String>,
     work_failed: bool,
     batch_created: bool,
     pending_busbar_id: String,
     target_upstream: String,
-    target_protocol: String,
+    target_protocol: Option<Protocol>,
     target_base_path: String,
     target_anthropic_version: String,
     upstream_status: u32,
     upstream_body: Vec<u8>,
     upstream_overflow: bool,
+    upstream_output_gate_overflow: bool,
     upstream_truncated_err: bool,
 }
 
@@ -199,6 +204,7 @@ enum Phase {
     DeleteFileLookup,
     DeleteFileUpstream,
     FileContentLookup,
+    FileContentLookupBatch,
     FileContentLookupChunks,
     FileContentUpstream,
     CreateBatchLookupFile,
@@ -396,8 +402,11 @@ impl Plugin for BatchPlane {
         );
 
         for &word in PROTOCOLS {
+            let Some(proto) = Protocol::parse(word) else {
+                continue;
+            };
             d.provider_protocol(word);
-            let (style, cfg) = default_protocol_auth(word);
+            let (style, cfg) = default_protocol_auth(proto);
             d.protocol_auth(word, style, cfg);
         }
         d.provider_schema(settings::PROVIDER_SCHEMA);
@@ -432,27 +441,23 @@ fn declare_route(d: &mut Describe<'_>, spec: RouteSpec<'_>) {
     d.refusal_envelope(spec.id);
 }
 
-fn default_protocol_auth(word: &str) -> (&'static str, &'static str) {
-    match word {
-        "openai" => (
+fn default_protocol_auth(proto: Protocol) -> (&'static str, &'static str) {
+    match proto {
+        Protocol::OpenAi => (
             "bearer",
             r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai"}"#,
         ),
-        "anthropic" => (
+        Protocol::Anthropic => (
             "api-key",
             r#"{"header":"x-api-key","own":{},"passthrough":{},"families":[],"protocol":"anthropic"}"#,
         ),
-        "gemini" => (
+        Protocol::Gemini => (
             "api-key",
             r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini"}"#,
         ),
-        "bedrock" => (
+        Protocol::Bedrock => (
             "sigv4",
             r#"{"service":"bedrock","region_after":["bedrock","bedrock-runtime"],"region_default":"us-east-1"}"#,
-        ),
-        _ => (
-            "bearer",
-            r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai"}"#,
         ),
     }
 }
@@ -471,7 +476,7 @@ impl Plane for BatchPlane {
         };
 
         match req.route() {
-            ROUTE_FILES_UPLOAD => self.handle_files_upload(cx, req, body.get(), &mut s, out)?,
+            ROUTE_FILES_UPLOAD => self.handle_files_upload(req, body.get(), &mut s, out)?,
             ROUTE_FILES_LIST => {
                 out.fact_text(FACT_OP, "files.list")?;
                 s.phase = Phase::ListFiles;
@@ -591,8 +596,7 @@ impl Plane for BatchPlane {
     }
 
     fn upstream(&self, cx: Ctx, s: &mut Session, target: &Target, out: &mut Out) -> Res {
-        let proto = target.protocol();
-        if !PROTOCOLS.contains(&proto) {
+        let Some(proto) = Protocol::parse(target.protocol()) else {
             out.attempt(
                 plane::ATT_DECLINE,
                 plane::FC_RETRY_ELSEWHERE,
@@ -600,14 +604,15 @@ impl Plane for BatchPlane {
                 "upstream protocol is not served by busbar-plane-batch",
             )?;
             return Ok(());
-        }
+        };
 
         target.upstream().clone_into(&mut s.target_upstream);
-        proto.clone_into(&mut s.target_protocol);
+        s.target_protocol = Some(proto);
         target.base_path().clone_into(&mut s.target_base_path);
         s.upstream_status = 0;
-        s.upstream_body.clear();
+        s.upstream_body = Vec::new();
         s.upstream_overflow = false;
+        s.upstream_output_gate_overflow = false;
         s.upstream_truncated_err = false;
 
         let opts = ProviderOptions::parse(target.provider())?;
@@ -616,127 +621,20 @@ impl Plane for BatchPlane {
 
         match s.phase {
             Phase::UploadForward => {
-                s.items.clear();
-                let Some(upload) = s.upload.as_ref() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                if proto == "openai" {
-                    let seed = cx
-                        .services()
-                        .random::<8>()
-                        .map(|b| hex_lower(&b))
-                        .unwrap_or_else(|_| format!("{:016x}", cx.services().mono_ns()));
-                    let (ct, prefix, suffix) = encode_multipart_framing(upload, &seed);
-                    out.method("POST")?;
-                    out.path(&join_path(target.base_path(), "/v1/files"))?;
-                    out.pair("content-type", ct.as_bytes())?;
-                    out.up_body_parts(&[&prefix, &upload.content, &suffix])?;
-                    out.up_end()?;
-                } else if proto == "gemini" {
-                    let ver = opts.gemini_api_version();
-                    let gem_body;
-                    let payload: &[u8] = if upload.purpose == "batch" {
-                        gem_body = match translate_openai_jsonl_to_gemini_jsonl(&upload.content) {
-                            Ok(b) => b,
-                            Err(why) => {
-                                respond_openai_error(
-                                    out,
-                                    400,
-                                    &why,
-                                    "invalid_request_error",
-                                    Some("file"),
-                                    Some("invalid_jsonl"),
-                                )?;
-                                s.phase = Phase::Done;
-                                return Ok(());
-                            }
-                        };
-                        &gem_body
-                    } else {
-                        &upload.content
-                    };
-                    out.method("POST")?;
-                    out.path(&join_path(
-                        target.base_path(),
-                        &format!("/upload/{ver}/files"),
-                    ))?;
-                    out.pair("content-type", b"application/jsonl")?;
-                    out.pair("x-goog-upload-protocol", b"raw")?;
-                    out.up_body(payload)?;
-                    out.up_end()?;
-                } else {
-                    // Anthropic / Bedrock: stage inline chunks in caller-scoped records when
-                    // `POST /v1/files` targets an inline-batch provider.
-                    let fid = mint_id(cx, "file-");
-                    let now = cx.services().now_s();
-                    let ttl = upload
-                        .expires_after_seconds
-                        .map(|secs| secs.clamp(60, MAX_RECORD_TTL_SECS))
-                        .unwrap_or(self.settings.limits.default_file_ttl_secs);
-                    let expires_at = Some(now.saturating_add(ttl));
-                    let chunks: Vec<&[u8]> = upload.content.chunks(INLINE_CHUNK_BYTES).collect();
-                    if chunks.len() > self.settings.limits.max_inline_stage_chunks {
-                        respond_openai_error(
-                            out,
-                            413,
-                            "batch input file exceeds max_inline_stage_chunks for cross-provider inline staging",
-                            "invalid_request_error",
-                            Some("file"),
-                            Some("file_too_large_for_inline_staging"),
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                    let rec = FileRecord {
-                        id: fid.clone(),
-                        upstream_id: fid.clone(),
-                        upstream_name: s.target_upstream.clone(),
-                        protocol: proto.to_owned(),
-                        filename: upload.filename.clone(),
-                        purpose: upload.purpose.clone(),
-                        bytes: upload.content.len() as u64,
-                        sha256_hex: s.upload_sha256_hex.clone(),
-                        created_at: now,
-                        expires_at,
-                        item_count: s.upload_item_count,
-                        primary_model: s.upload_primary_model.clone(),
-                        endpoint: s.upload_endpoint.clone(),
-                        estimated_input_tokens: s.upload_est_in,
-                        estimated_output_tokens: s.upload_est_out,
-                        chunk_count: chunks.len() as u32,
-                        inline_only: true,
-                        local_delete_only: false,
-                        pii_findings: s.upload_pii_findings,
-                        results_path: None,
-                        is_error_projection: false,
-                        work_ref: None,
-                        usage_settled: false,
-                    };
-                    let rec_json =
-                        json::to_vec(&rec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                    if rec_json.len() > INLINE_CHUNK_BYTES {
-                        return Err(Fail::failed(failed::F_INTERNAL));
-                    }
-                    for (idx, chunk) in chunks.iter().enumerate() {
-                        out.store(plane::LK_CALLER, ttl, &chunk_key(&fid, idx as u32), chunk)?;
-                    }
-                    out.store(plane::LK_CALLER, ttl, &file_key(&fid), &rec_json)?;
-                    out.audit(plane::AUDIT_APPLIED, "file.upload.staged", &fid)?;
-                    respond_json(out, 200, &rec.to_wire())?;
-                    s.phase = Phase::Done;
-                }
+                self.dispatch_upload_forward(cx, s, proto, target, &opts, out)?;
             }
             Phase::DeleteFileUpstream => {
                 let Some(rec) = s.file_rec.as_ref() else {
                     return Err(Fail::failed(failed::F_INTERNAL));
                 };
                 let path = match proto {
-                    "openai" => format!("/v1/files/{}", rec.upstream_id),
-                    "gemini" => format!("/{}/{}", opts.gemini_api_version(), rec.upstream_id),
-                    "anthropic" | "bedrock" => {
+                    Protocol::OpenAi => format!("/v1/files/{}", rec.upstream_id),
+                    Protocol::Gemini => {
+                        format!("/{}/{}", opts.gemini_api_version(), rec.upstream_id)
+                    }
+                    Protocol::Anthropic | Protocol::Bedrock => {
                         return Err(Fail::failed(failed::F_INTERNAL));
                     }
-                    _ => return Err(Fail::failed(failed::F_INTERNAL)),
                 };
                 out.method("DELETE")?;
                 out.path(&join_path(target.base_path(), &path))?;
@@ -747,11 +645,11 @@ impl Plane for BatchPlane {
                     return Err(Fail::failed(failed::F_INTERNAL));
                 };
                 let path = match proto {
-                    "openai" => format!("/v1/files/{}/content", rec.upstream_id),
-                    "anthropic" => rec.results_path.clone().unwrap_or_else(|| {
+                    Protocol::OpenAi => format!("/v1/files/{}/content", rec.upstream_id),
+                    Protocol::Anthropic => rec.results_path.clone().unwrap_or_else(|| {
                         format!("/v1/messages/batches/{}/results", rec.upstream_id)
                     }),
-                    "gemini" => {
+                    Protocol::Gemini => {
                         let ver = opts.gemini_api_version();
                         let ver_prefix = format!("/{ver}/");
                         let raw = rec.results_path.as_deref().unwrap_or(&rec.upstream_id);
@@ -759,7 +657,7 @@ impl Plane for BatchPlane {
                             .strip_prefix(&ver_prefix)
                             .or_else(|| raw.strip_prefix('/'))
                             .unwrap_or(raw);
-                        if !trimmed.starts_with("files/") || !is_safe_resource_ref(trimmed) {
+                        if !is_safe_gemini_resource(trimmed, "files/") {
                             out.audit(plane::AUDIT_REJECTED, "file.content.not_found", &rec.id)?;
                             respond_openai_error(
                                 out,
@@ -774,7 +672,7 @@ impl Plane for BatchPlane {
                         }
                         format!("/download/{ver}/{trimmed}:download?alt=media")
                     }
-                    "bedrock" => {
+                    Protocol::Bedrock => {
                         respond_openai_error(
                             out,
                             501,
@@ -786,11 +684,10 @@ impl Plane for BatchPlane {
                         s.phase = Phase::Done;
                         return Ok(());
                     }
-                    _ => return Err(Fail::failed(failed::F_INTERNAL)),
                 };
                 out.method("GET")?;
                 out.path(&join_path(target.base_path(), &path))?;
-                if proto == "anthropic" {
+                if proto == Protocol::Anthropic {
                     out.pair("anthropic-version", opts.anthropic_version().as_bytes())?;
                 }
                 out.up_end()?;
@@ -815,19 +712,22 @@ impl Plane for BatchPlane {
                     return Err(Fail::failed(failed::F_INTERNAL));
                 };
                 let model = frec.primary_model.as_deref().unwrap_or(target.member());
-                let tr = match translate_create_batch(&CreateBatchInput {
-                    protocol: proto,
-                    busbar_batch_id: &s.pending_busbar_id,
-                    model,
-                    endpoint: &creq.endpoint,
-                    input_file_id: &creq.input_file_id,
-                    upstream_file_id: &frec.upstream_id,
-                    completion_window: &creq.completion_window,
-                    metadata: creq.metadata.as_ref(),
-                    output_expires_after: creq.output_expires_after.as_ref(),
-                    items: &s.items,
-                    opts: &opts,
-                }) {
+                let tr = match translate_create_batch_bounded(
+                    &CreateBatchInput {
+                        protocol: proto.as_str(),
+                        busbar_batch_id: &s.pending_busbar_id,
+                        model,
+                        endpoint: &creq.endpoint,
+                        input_file_id: &creq.input_file_id,
+                        upstream_file_id: &frec.upstream_id,
+                        completion_window: &creq.completion_window,
+                        metadata: creq.metadata.as_ref(),
+                        output_expires_after: creq.output_expires_after.as_ref(),
+                        items: &s.items,
+                        opts: &opts,
+                    },
+                    self.settings.limits.max_file_bytes,
+                ) {
                     Ok(tr) => tr,
                     Err(TranslateError::Config(msg)) => {
                         out.attempt(plane::ATT_DECLINE, plane::FC_RETRY_ELSEWHERE, 0, &msg)?;
@@ -837,9 +737,9 @@ impl Plane for BatchPlane {
                         return Err(Fail::refused_because(refused::R_INVALID, msg));
                     }
                 };
-                if proto != "openai" {
+                if proto != Protocol::OpenAi {
                     out.fact_text(plane::F_TRANSLATION_FROM, "openai")?;
-                    out.fact_text(plane::F_TRANSLATION_TO, proto)?;
+                    out.fact_text(plane::F_TRANSLATION_TO, proto.as_str())?;
                 }
                 out.method(tr.method)?;
                 out.path(&join_path(target.base_path(), &tr.path))?;
@@ -853,7 +753,7 @@ impl Plane for BatchPlane {
                 let Some(brec) = s.batch_rec.as_ref() else {
                     return Err(Fail::failed(failed::F_INTERNAL));
                 };
-                let tr = match translate_get_batch(proto, &brec.upstream_id, &opts) {
+                let tr = match translate_get_batch(proto.as_str(), &brec.upstream_id, &opts) {
                     Ok(tr) => tr,
                     Err(TranslateError::Config(msg)) => {
                         out.attempt(plane::ATT_DECLINE, plane::FC_RETRY_ELSEWHERE, 0, &msg)?;
@@ -874,7 +774,7 @@ impl Plane for BatchPlane {
                 let Some(brec) = s.batch_rec.as_ref() else {
                     return Err(Fail::failed(failed::F_INTERNAL));
                 };
-                let tr = match translate_cancel_batch(proto, &brec.upstream_id, &opts) {
+                let tr = match translate_cancel_batch(proto.as_str(), &brec.upstream_id, &opts) {
                     Ok(tr) => tr,
                     Err(TranslateError::Config(msg)) => {
                         out.attempt(plane::ATT_DECLINE, plane::FC_RETRY_ELSEWHERE, 0, &msg)?;
@@ -906,7 +806,19 @@ impl Plane for BatchPlane {
                 out.pair("anthropic-version", opts.anthropic_version().as_bytes())?;
                 out.up_end()?;
             }
-            _ => {
+            Phase::Done
+            | Phase::ListFiles
+            | Phase::GetFile
+            | Phase::DeleteFileLookup
+            | Phase::FileContentLookup
+            | Phase::FileContentLookupBatch
+            | Phase::FileContentLookupChunks
+            | Phase::CreateBatchLookupFile
+            | Phase::CreateBatchLookupChunks
+            | Phase::ListBatches
+            | Phase::GetBatchLookup
+            | Phase::CancelBatchLookup
+            | Phase::RecoverLookup => {
                 return Err(Fail::failed(failed::F_INTERNAL));
             }
         }
@@ -924,21 +836,32 @@ impl Plane for BatchPlane {
         Ok(())
     }
 
-    fn rewrite(&self, cx: Ctx, s: &mut Session, conversation: &[u8], out: &mut Out) -> Res {
+    fn rewrite(&self, _cx: Ctx, s: &mut Session, conversation: &[u8], out: &mut Out) -> Res {
         if s.items.is_empty() {
             return Ok(());
         }
-        let rewritten = apply_conversation_rewrite(&mut s.items, conversation)
+        let mut rewritten = apply_conversation_rewrite(&mut s.items, conversation)
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "invalid batch rewrite"))?;
-        if rewritten.len() > self.settings.limits.max_file_bytes {
-            return Err(Fail::refused_because(
-                refused::R_INVALID,
-                "rewritten batch file exceeds max_file_bytes",
-            ));
-        }
         if let Some(upload) = s.upload.as_mut() {
+            let new_prefix_end = rewritten.len();
+            if s.items_suffix_offset < upload.content.len() {
+                let suffix = &upload.content[s.items_suffix_offset..];
+                if new_prefix_end.saturating_add(suffix.len()) > self.settings.limits.max_file_bytes
+                {
+                    return Err(Fail::refused_because(
+                        refused::R_INVALID,
+                        "rewritten batch file exceeds max_file_bytes",
+                    ));
+                }
+                rewritten.extend_from_slice(suffix);
+            } else if new_prefix_end > self.settings.limits.max_file_bytes {
+                return Err(Fail::refused_because(
+                    refused::R_INVALID,
+                    "rewritten batch file exceeds max_file_bytes",
+                ));
+            }
+            s.items_suffix_offset = new_prefix_end;
             upload.content = rewritten;
-            s.upload_sha256_hex = sha256_hex(cx, &upload.content);
         }
         out.audit(
             plane::AUDIT_APPLIED,
@@ -987,9 +910,206 @@ impl Plane for BatchPlane {
 }
 
 impl BatchPlane {
-    fn handle_files_upload(
+    fn dispatch_upload_forward(
         &self,
         cx: Ctx,
+        s: &mut Session,
+        proto: Protocol,
+        target: &Target,
+        opts: &ProviderOptions,
+        out: &mut Out,
+    ) -> Res {
+        let Some(upload) = s.upload.as_ref() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        match proto {
+            Protocol::OpenAi => {
+                s.items = Vec::new();
+                let seed = cx
+                    .services()
+                    .random::<8>()
+                    .map(|b| hex_lower(&b))
+                    .unwrap_or_else(|_| format!("{:016x}", cx.services().mono_ns()));
+                let (ct, prefix, suffix) = encode_multipart_framing(upload, &seed);
+                out.method("POST")?;
+                out.path(&join_path(target.base_path(), "/v1/files"))?;
+                out.pair("content-type", ct.as_bytes())?;
+                out.up_body_parts(&[&prefix, &upload.content, &suffix])?;
+                out.up_end()?;
+            }
+            Protocol::Gemini => {
+                let ver = opts.gemini_api_version();
+                let gem_body;
+                let payload: &[u8] = if upload.purpose == "batch" {
+                    let translated =
+                        if !s.items.is_empty() && s.items_suffix_offset == upload.content.len() {
+                            let items = std::mem::take(&mut s.items);
+                            translate_openai_items_to_gemini_jsonl_bounded(
+                                &items,
+                                self.settings.limits.max_file_bytes,
+                            )
+                        } else {
+                            s.items = Vec::new();
+                            translate_openai_jsonl_to_gemini_jsonl_bounded(
+                                &upload.content,
+                                self.settings.limits.max_file_bytes,
+                            )
+                        };
+                    gem_body = match translated {
+                        Ok(b) => b,
+                        Err(GeminiTranslateError::TooLarge(why)) => {
+                            respond_openai_error(
+                                out,
+                                413,
+                                &why,
+                                "invalid_request_error",
+                                Some("file"),
+                                Some("file_too_large"),
+                            )?;
+                            s.phase = Phase::Done;
+                            return Ok(());
+                        }
+                        Err(GeminiTranslateError::Invalid(why)) => {
+                            respond_openai_error(
+                                out,
+                                400,
+                                &why,
+                                "invalid_request_error",
+                                Some("file"),
+                                Some("invalid_jsonl"),
+                            )?;
+                            s.phase = Phase::Done;
+                            return Ok(());
+                        }
+                    };
+                    &gem_body
+                } else {
+                    s.items = Vec::new();
+                    &upload.content
+                };
+                out.method("POST")?;
+                out.path(&join_path(
+                    target.base_path(),
+                    &format!("/upload/{ver}/files"),
+                ))?;
+                out.pair("content-type", b"application/jsonl")?;
+                out.pair("x-goog-upload-protocol", b"raw")?;
+                out.up_body(payload)?;
+                out.up_end()?;
+            }
+            Protocol::Anthropic => {
+                s.items = Vec::new();
+                let fid = mint_id(cx, "file-");
+                let now = cx.services().now_s();
+                let ttl = upload
+                    .expires_after_seconds
+                    .map(|secs| secs.clamp(MIN_EXPIRES_AFTER_SECS, MAX_RECORD_TTL_SECS))
+                    .unwrap_or(self.settings.limits.default_file_ttl_secs);
+                let expires_at = Some(now.saturating_add(ttl));
+                let chunks: Vec<&[u8]> = upload.content.chunks(INLINE_CHUNK_BYTES).collect();
+                if chunks.len() > self.settings.limits.max_inline_stage_chunks {
+                    respond_openai_error(
+                        out,
+                        413,
+                        "batch input file exceeds max_inline_stage_chunks for cross-provider inline staging",
+                        "invalid_request_error",
+                        Some("file"),
+                        Some("file_too_large_for_inline_staging"),
+                    )?;
+                    s.phase = Phase::Done;
+                    return Ok(());
+                }
+                let rec = FileRecord {
+                    id: fid.clone(),
+                    upstream_id: fid.clone(),
+                    upstream_name: s.target_upstream.clone(),
+                    protocol: proto.as_str().to_owned(),
+                    filename: upload.filename.clone(),
+                    purpose: upload.purpose.clone(),
+                    bytes: upload.content.len() as u64,
+                    sha256_hex: sha256_hex(cx, &upload.content),
+                    created_at: now,
+                    expires_at,
+                    item_count: s.upload_item_count,
+                    primary_model: s.upload_primary_model.clone(),
+                    endpoint: s.upload_endpoint.clone(),
+                    estimated_input_tokens: s.upload_est_in,
+                    estimated_output_tokens: s.upload_est_out,
+                    chunk_count: chunks.len() as u32,
+                    inline_only: true,
+                    local_delete_only: false,
+                    pii_findings: s.upload_pii_findings,
+                    results_path: None,
+                    is_error_projection: false,
+                    batch_id: None,
+                    work_ref: None,
+                    usage_settled: false,
+                };
+                let rec_json = json::to_vec(&rec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+                if rec_json.len() > INLINE_CHUNK_BYTES {
+                    return Err(Fail::failed(failed::F_INTERNAL));
+                }
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    out.store(plane::LK_CALLER, ttl, &chunk_key(&fid, idx as u32), chunk)?;
+                }
+                out.store(plane::LK_CALLER, ttl, &file_key(&fid), &rec_json)?;
+                out.fact_text(FACT_PROVIDER, proto.as_str())?;
+                out.audit(plane::AUDIT_APPLIED, "file.upload.staged", &fid)?;
+                respond_json(out, 200, &rec.to_wire())?;
+                s.phase = Phase::Done;
+            }
+            Protocol::Bedrock => {
+                // Bedrock batch jobs read pre-staged S3 inputs under `s3_input_prefix`, so stage
+                // caller-scoped metadata only without storing `file_chunk:*` records.
+                s.items = Vec::new();
+                let fid = mint_id(cx, "file-");
+                let now = cx.services().now_s();
+                let ttl = upload
+                    .expires_after_seconds
+                    .map(|secs| secs.clamp(MIN_EXPIRES_AFTER_SECS, MAX_RECORD_TTL_SECS))
+                    .unwrap_or(self.settings.limits.default_file_ttl_secs);
+                let rec = FileRecord {
+                    id: fid.clone(),
+                    upstream_id: fid.clone(),
+                    upstream_name: s.target_upstream.clone(),
+                    protocol: proto.as_str().to_owned(),
+                    filename: upload.filename.clone(),
+                    purpose: upload.purpose.clone(),
+                    bytes: upload.content.len() as u64,
+                    sha256_hex: sha256_hex(cx, &upload.content),
+                    created_at: now,
+                    expires_at: Some(now.saturating_add(ttl)),
+                    item_count: s.upload_item_count,
+                    primary_model: s.upload_primary_model.clone(),
+                    endpoint: s.upload_endpoint.clone(),
+                    estimated_input_tokens: s.upload_est_in,
+                    estimated_output_tokens: s.upload_est_out,
+                    chunk_count: 0,
+                    inline_only: false,
+                    local_delete_only: true,
+                    pii_findings: s.upload_pii_findings,
+                    results_path: None,
+                    is_error_projection: false,
+                    batch_id: None,
+                    work_ref: None,
+                    usage_settled: false,
+                };
+                let rec_json = json::to_vec(&rec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+                if rec_json.len() > INLINE_CHUNK_BYTES {
+                    return Err(Fail::failed(failed::F_INTERNAL));
+                }
+                out.store(plane::LK_CALLER, ttl, &file_key(&fid), &rec_json)?;
+                out.fact_text(FACT_PROVIDER, proto.as_str())?;
+                out.audit(plane::AUDIT_APPLIED, "file.upload.staged", &fid)?;
+                respond_json(out, 200, &rec.to_wire())?;
+                s.phase = Phase::Done;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_files_upload(
+        &self,
         req: &Req,
         raw_body: &[u8],
         s: &mut Session,
@@ -1053,43 +1173,78 @@ impl BatchPlane {
         let retain_items = req.flags() & plane::RQ_PROJECT != 0;
 
         if upload.purpose == "batch" {
-            let analysis = match analyze_batch_jsonl_opts(
+            match self.settings.limits.pii_screening_mode {
+                PiiMode::Off => {}
+                PiiMode::Audit => {
+                    pii_findings =
+                        pii_findings.saturating_add(count_pii_findings(&upload.filename));
+                }
+                PiiMode::Block => {
+                    let n = count_pii_findings(&upload.filename);
+                    if n > 0 {
+                        out.audit(plane::AUDIT_REJECTED, "batch.pii.blocked", "filename")?;
+                        respond_openai_error(
+                            out,
+                            400,
+                            "PII screening blocked batch filename",
+                            "invalid_request_error",
+                            Some("file"),
+                            Some("pii_policy_violation"),
+                        )?;
+                        return Ok(());
+                    }
+                }
+                PiiMode::Redact => {
+                    if let Some((mut redacted, n)) = redact_pii_text_if_needed(&upload.filename) {
+                        truncate_utf8(&mut redacted, 255);
+                        upload.filename = redacted;
+                        pii_findings = pii_findings.saturating_add(n);
+                    }
+                }
+            }
+
+            let typed = match analyze_batch_jsonl_typed(
                 &upload.content,
                 &self.settings.limits,
                 retain_items,
             ) {
                 Ok(a) => a,
-                Err(why) => {
-                    if why.contains("exceeds max_file_bytes") {
-                        respond_openai_error(
-                            out,
-                            413,
-                            &why,
-                            "invalid_request_error",
-                            Some("file"),
-                            Some("file_too_large"),
-                        )?;
-                        return Ok(());
-                    }
-                    let is_pii = why.starts_with("PII screening blocked");
-                    if is_pii {
-                        out.audit(plane::AUDIT_REJECTED, "batch.pii.blocked", &upload.filename)?;
-                    }
+                Err(JsonlError::TooLarge(why)) => {
+                    respond_openai_error(
+                        out,
+                        413,
+                        &why,
+                        "invalid_request_error",
+                        Some("file"),
+                        Some("file_too_large"),
+                    )?;
+                    return Ok(());
+                }
+                Err(JsonlError::PiiBlocked(why)) => {
+                    out.audit(plane::AUDIT_REJECTED, "batch.pii.blocked", &upload.filename)?;
                     respond_openai_error(
                         out,
                         400,
                         &why,
                         "invalid_request_error",
                         Some("file"),
-                        Some(if is_pii {
-                            "pii_policy_violation"
-                        } else {
-                            "invalid_jsonl"
-                        }),
+                        Some("pii_policy_violation"),
+                    )?;
+                    return Ok(());
+                }
+                Err(JsonlError::Invalid(why)) => {
+                    respond_openai_error(
+                        out,
+                        400,
+                        &why,
+                        "invalid_request_error",
+                        Some("file"),
+                        Some("invalid_jsonl"),
                     )?;
                     return Ok(());
                 }
             };
+            let analysis = typed.analysis;
             if let Some(redacted) = analysis.screened_bytes {
                 upload.content = redacted;
             }
@@ -1097,8 +1252,9 @@ impl BatchPlane {
             endpoint = analysis.endpoint;
             est_in = analysis.estimated_input_tokens;
             est_out = analysis.estimated_output_tokens;
-            pii_findings = analysis.pii_findings;
+            pii_findings = pii_findings.saturating_add(analysis.pii_findings);
             s.upload_item_count = analysis.item_count;
+            s.items_suffix_offset = typed.retained_prefix_end;
             if retain_items {
                 s.items = analysis.items;
             }
@@ -1112,16 +1268,18 @@ impl BatchPlane {
             }
         }
 
-        s.upload_sha256_hex = sha256_hex(cx, &upload.content);
         s.upload_primary_model.clone_from(&primary_model);
         s.upload_endpoint.clone_from(&endpoint);
         s.upload_est_in = est_in;
         s.upload_est_out = est_out;
         s.upload_pii_findings = pii_findings;
 
-        if req.flags() & plane::RQ_PROJECT != 0 {
+        if retain_items {
             let (conv, mut complete) = build_conversation_projection(&s.items);
             if upload.purpose != "batch" && !upload.content.is_empty() {
+                complete = false;
+            }
+            if upload.purpose == "batch" && s.items_suffix_offset < upload.content.len() {
                 complete = false;
             }
             out.conversation(&conv)?;
@@ -1233,6 +1391,21 @@ impl BatchPlane {
                 Some("invalid_value"),
             )?;
             return Ok(());
+        }
+        if let Some(exp) = creq.output_expires_after.as_ref() {
+            if exp.anchor != "created_at"
+                || !(MIN_EXPIRES_AFTER_SECS..=MAX_RECORD_TTL_SECS).contains(&exp.seconds)
+            {
+                respond_openai_error(
+                    out,
+                    400,
+                    "output_expires_after must use anchor `created_at` and seconds between 3600 and 2592000",
+                    "invalid_request_error",
+                    Some("output_expires_after"),
+                    Some("invalid_value"),
+                )?;
+                return Ok(());
+            }
         }
         if !self
             .settings
@@ -1388,535 +1561,267 @@ impl BatchPlane {
                 hits.push((key, value));
             }
         }
-
         let now = cx.services().now_s();
 
         match s.phase {
-            Phase::ListFiles => {
-                let purpose_filter = parse_query_param(&s.query, "purpose");
-                let after = parse_query_param(&s.query, "after");
-                let order_asc = parse_query_param(&s.query, "order").as_deref() == Some("asc");
-                let limit = parse_query_param(&s.query, "limit")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(100)
-                    .clamp(1, 1000);
-
-                let mut files: Vec<FileRecord> = Vec::new();
-                for (_, val) in hits {
-                    if let Ok(rec) = json::parse::<FileRecord>(val) {
-                        if rec.expires_at.is_some_and(|exp| exp <= now) {
-                            continue;
-                        }
-                        if purpose_filter.as_deref().is_none_or(|pf| pf == rec.purpose) {
-                            files.push(rec);
-                        }
-                    }
-                }
-                files.sort_by(|a, b| {
-                    let ord = if order_asc {
-                        a.created_at.cmp(&b.created_at)
-                    } else {
-                        b.created_at.cmp(&a.created_at)
-                    };
-                    ord.then_with(|| a.id.cmp(&b.id))
-                });
-                let start = match after.as_deref() {
-                    None => 0,
-                    Some(aid) => match files.iter().position(|f| f.id == aid) {
-                        Some(i) => i + 1,
-                        None => files.len(),
-                    },
-                };
-                let slice = files.get(start..).unwrap_or(&[]);
-                let has_more = slice.len() > limit;
-                let page: Vec<OpenAIFile> =
-                    slice.iter().take(limit).map(FileRecord::to_wire).collect();
-                let first_id = page.first().map(|f| f.id.clone()).unwrap_or_default();
-                let last_id = page.last().map(|f| f.id.clone()).unwrap_or_default();
-                let resp = ListFilesResponse {
-                    object: String::from("list"),
-                    data: page,
-                    first_id,
-                    last_id,
-                    has_more,
-                };
-                out.audit(plane::AUDIT_APPLIED, "file.list", "caller_scope")?;
-                respond_json(out, 200, &resp)?;
-                s.phase = Phase::Done;
-            }
-            Phase::GetFile => {
-                let Some((_, val)) = hits.first() else {
-                    out.audit(
-                        plane::AUDIT_REJECTED,
-                        "file.retrieve.not_found",
-                        &s.resource_id,
-                    )?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "No such File object",
-                        "invalid_request_error",
-                        Some("file_id"),
-                        Some("file_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                };
-                let rec: FileRecord =
-                    json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                if rec.expires_at.is_some_and(|exp| exp <= now) {
-                    out.audit(plane::AUDIT_REJECTED, "file.retrieve.not_found", &rec.id)?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "No such File object",
-                        "invalid_request_error",
-                        Some("file_id"),
-                        Some("file_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                }
-                out.audit(plane::AUDIT_APPLIED, "file.retrieve", &rec.id)?;
-                respond_json(out, 200, &rec.to_wire())?;
-                s.phase = Phase::Done;
-            }
-            Phase::DeleteFileLookup => {
-                let Some((_, val)) = hits.first() else {
-                    out.audit(
-                        plane::AUDIT_REJECTED,
-                        "file.delete.not_found",
-                        &s.resource_id,
-                    )?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "No such File object",
-                        "invalid_request_error",
-                        Some("file_id"),
-                        Some("file_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                };
-                let rec: FileRecord =
-                    json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                if rec.inline_only || rec.local_delete_only {
-                    out.delete(plane::LK_CALLER, &file_key(&rec.id))?;
-                    if rec.inline_only {
-                        for idx in 0..rec.chunk_count {
-                            out.delete(plane::LK_CALLER, &chunk_key(&rec.id, idx))?;
-                        }
-                    }
-                    out.audit(plane::AUDIT_APPLIED, "file.delete", &rec.id)?;
-                    respond_json(
-                        out,
-                        200,
-                        &DeleteFileResponse {
-                            id: rec.id,
-                            object: String::from("file"),
-                            deleted: true,
-                        },
-                    )?;
-                    s.phase = Phase::Done;
-                } else {
-                    let up = rec.upstream_name.clone();
-                    s.file_rec = Some(rec);
-                    s.phase = Phase::DeleteFileUpstream;
-                    out.forward(0)?;
-                    out.fact_text(plane::W_UPSTREAM, &up)?;
-                }
-            }
-            Phase::FileContentLookup => {
-                let Some((_, val)) = hits.first() else {
-                    out.audit(
-                        plane::AUDIT_REJECTED,
-                        "file.content.not_found",
-                        &s.resource_id,
-                    )?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "No such File object",
-                        "invalid_request_error",
-                        Some("file_id"),
-                        Some("file_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                };
-                let rec: FileRecord =
-                    json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                if rec.expires_at.is_some_and(|exp| exp <= now) {
-                    out.audit(plane::AUDIT_REJECTED, "file.content.not_found", &rec.id)?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "No such File object",
-                        "invalid_request_error",
-                        Some("file_id"),
-                        Some("file_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                }
-                if rec.inline_only {
-                    if rec.chunk_count == 0 {
-                        respond_file_content(out, &rec.id, s.want_output_gate, b"")?;
-                        s.phase = Phase::Done;
-                    } else {
-                        let chunks = rec.chunk_count;
-                        let fid = rec.id.clone();
-                        s.file_rec = Some(rec);
-                        s.phase = Phase::FileContentLookupChunks;
-                        out.lookup(
-                            plane::LK_CALLER | plane::LK_PREFIX,
-                            chunks,
-                            &chunk_prefix(&fid),
-                        )?;
-                    }
-                } else {
-                    let up = rec.upstream_name.clone();
-                    s.file_rec = Some(rec);
-                    s.phase = Phase::FileContentUpstream;
-                    out.forward(0)?;
-                    out.fact_text(plane::W_UPSTREAM, &up)?;
-                }
-            }
-            Phase::FileContentLookupChunks => {
-                let Some(frec) = s.file_rec.as_ref() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                for (k, v) in hits {
-                    s.staged_chunks.insert(k.to_vec(), v.to_vec());
-                }
-                let assembled = match assemble_staged_chunks(
-                    &mut s.staged_chunks,
-                    &frec.id,
-                    frec.chunk_count,
-                    frec.bytes,
-                ) {
-                    Ok(buf) => buf,
-                    Err(_) => {
-                        out.audit(plane::AUDIT_REJECTED, "file.content.not_found", &frec.id)?;
-                        respond_openai_error(
-                            out,
-                            404,
-                            "staged file chunks are incomplete or expired",
-                            "invalid_request_error",
-                            Some("file_id"),
-                            Some("file_not_found"),
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                };
-                respond_file_content(out, &frec.id, s.want_output_gate, &assembled)?;
-                s.phase = Phase::Done;
-            }
+            Phase::ListFiles => self.handle_list_files(s, &hits, now, out),
+            Phase::GetFile => handle_get_file(s, &hits, now, out),
+            Phase::DeleteFileLookup => handle_delete_file_lookup(s, &hits, now, out),
+            Phase::FileContentLookup => handle_file_content_lookup(s, &hits, now, out),
+            Phase::FileContentLookupBatch => handle_file_content_lookup_batch(s, &hits, out),
+            Phase::FileContentLookupChunks => handle_file_content_lookup_chunks(s, &hits, out),
             Phase::CreateBatchLookupFile => {
-                let Some((_, val)) = hits.first() else {
-                    let fid = s
-                        .create_req
-                        .as_ref()
-                        .map(|r| r.input_file_id.as_str())
-                        .unwrap_or("");
-                    out.audit(plane::AUDIT_REJECTED, "batch.create.file_not_found", fid)?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "input_file_id was not found for this API key",
-                        "invalid_request_error",
-                        Some("input_file_id"),
-                        Some("file_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                };
-                let frec: FileRecord =
-                    json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                if frec.expires_at.is_some_and(|exp| exp <= now) {
-                    out.audit(
-                        plane::AUDIT_REJECTED,
-                        "batch.create.file_not_found",
-                        &frec.id,
-                    )?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "input_file_id was not found for this API key",
-                        "invalid_request_error",
-                        Some("input_file_id"),
-                        Some("file_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
+                self.handle_create_batch_lookup_file(s, &hits, now, out)
+            }
+            Phase::CreateBatchLookupChunks => self.handle_create_batch_lookup_chunks(s, &hits, out),
+            Phase::ListBatches => handle_list_batches(s, &hits, out),
+            Phase::GetBatchLookup => handle_get_batch_lookup(s, &hits, out),
+            Phase::CancelBatchLookup => handle_cancel_batch_lookup(s, &hits, out),
+            Phase::RecoverLookup => handle_recover_lookup(s, &hits, out),
+            Phase::Done
+            | Phase::UploadForward
+            | Phase::DeleteFileUpstream
+            | Phase::FileContentUpstream
+            | Phase::CreateBatchUpstream
+            | Phase::GetBatchUpstream
+            | Phase::CancelBatchUpstream
+            | Phase::RecoverUpstream
+            | Phase::RecoverAnthropicResults => Ok(()),
+        }
+    }
+
+    fn handle_list_files(
+        &self,
+        s: &mut Session,
+        hits: &[(&[u8], &[u8])],
+        now: u64,
+        out: &mut Out,
+    ) -> Res {
+        let _ = self;
+        let purpose_filter = parse_query_param(&s.query, "purpose");
+        let after = parse_query_param(&s.query, "after");
+        let order_asc = parse_query_param(&s.query, "order").as_deref() == Some("asc");
+        let limit = parse_query_param(&s.query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100)
+            .clamp(1, 1000);
+
+        let mut files: Vec<FileRecord> = Vec::new();
+        for &(_, val) in hits {
+            if let Ok(rec) = json::parse::<FileRecord>(val) {
+                if rec.expires_at.is_some_and(|exp| exp <= now) {
+                    continue;
                 }
-                if frec.purpose != "batch" {
-                    respond_openai_error(
-                        out,
-                        400,
-                        "input_file_id must have purpose `batch`",
-                        "invalid_request_error",
-                        Some("input_file_id"),
-                        Some("invalid_file_purpose"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                }
-                if let Some(creq) = s.create_req.as_ref() {
-                    if frec
-                        .endpoint
-                        .as_deref()
-                        .is_some_and(|ep| ep != creq.endpoint)
-                    {
-                        respond_openai_error(
-                            out,
-                            400,
-                            "input_file_id endpoint does not match batch endpoint",
-                            "invalid_request_error",
-                            Some("endpoint"),
-                            Some("endpoint_mismatch"),
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                }
-                if self.settings.limits.max_estimated_tokens_per_batch > 0 {
-                    let est_total = frec
-                        .estimated_input_tokens
-                        .saturating_add(frec.estimated_output_tokens);
-                    if est_total > self.settings.limits.max_estimated_tokens_per_batch {
-                        out.audit(plane::AUDIT_REJECTED, "batch.create.budget_cap", &frec.id)?;
-                        respond_openai_error(
-                            out,
-                            400,
-                            "estimated batch tokens exceed gateway per-batch budget cap",
-                            "invalid_request_error",
-                            Some("input_file_id"),
-                            Some("batch_token_limit_exceeded"),
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                }
-                let chunks = if frec.protocol == "bedrock" {
-                    0
-                } else {
-                    frec.chunk_count
-                };
-                let fid = frec.id.clone();
-                s.file_rec = Some(frec);
-                if chunks > 0 {
-                    s.phase = Phase::CreateBatchLookupChunks;
-                    out.lookup(
-                        plane::LK_CALLER | plane::LK_PREFIX,
-                        chunks,
-                        &chunk_prefix(&fid),
-                    )?;
-                } else {
-                    self.dispatch_create_batch(s, out)?;
+                if purpose_filter.as_deref().is_none_or(|pf| pf == rec.purpose) {
+                    files.push(rec);
                 }
             }
-            Phase::CreateBatchLookupChunks => {
-                let Some(frec) = s.file_rec.as_ref() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                for (k, v) in hits {
-                    s.staged_chunks.insert(k.to_vec(), v.to_vec());
-                }
-                let assembled = match assemble_staged_chunks(
-                    &mut s.staged_chunks,
-                    &frec.id,
-                    frec.chunk_count,
-                    frec.bytes,
-                ) {
-                    Ok(buf) => buf,
-                    Err(_) => {
-                        respond_openai_error(
-                            out,
-                            404,
-                            "staged input file chunks are incomplete or expired",
-                            "invalid_request_error",
-                            Some("input_file_id"),
-                            Some("file_not_found"),
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                };
-                let Ok(text) = std::str::from_utf8(&assembled) else {
+        }
+        files.sort_by(|a, b| {
+            let ord = if order_asc {
+                a.created_at.cmp(&b.created_at)
+            } else {
+                b.created_at.cmp(&a.created_at)
+            };
+            ord.then_with(|| a.id.cmp(&b.id))
+        });
+        let start = match after.as_deref() {
+            None => 0,
+            Some(aid) => match files.iter().position(|f| f.id == aid) {
+                Some(i) => i + 1,
+                None => files.len(),
+            },
+        };
+        let slice = files.get(start..).unwrap_or(&[]);
+        let has_more = slice.len() > limit;
+        let page: Vec<OpenAIFile> = slice.iter().take(limit).map(FileRecord::to_wire).collect();
+        let first_id = page.first().map(|f| f.id.clone()).unwrap_or_default();
+        let last_id = page.last().map(|f| f.id.clone()).unwrap_or_default();
+        let resp = ListFilesResponse {
+            object: String::from("list"),
+            data: page,
+            first_id,
+            last_id,
+            has_more,
+        };
+        out.audit(plane::AUDIT_APPLIED, "file.list", "caller_scope")?;
+        respond_json(out, 200, &resp)?;
+        s.phase = Phase::Done;
+        Ok(())
+    }
+
+    fn handle_create_batch_lookup_file(
+        &self,
+        s: &mut Session,
+        hits: &[(&[u8], &[u8])],
+        now: u64,
+        out: &mut Out,
+    ) -> Res {
+        let Some(&(_, val)) = hits.first() else {
+            let fid = s
+                .create_req
+                .as_ref()
+                .map(|r| r.input_file_id.as_str())
+                .unwrap_or("");
+            out.audit(plane::AUDIT_REJECTED, "batch.create.file_not_found", fid)?;
+            respond_openai_error(
+                out,
+                404,
+                "input_file_id was not found for this API key",
+                "invalid_request_error",
+                Some("input_file_id"),
+                Some("file_not_found"),
+            )?;
+            s.phase = Phase::Done;
+            return Ok(());
+        };
+        let frec: FileRecord = json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+        if frec.expires_at.is_some_and(|exp| exp <= now) {
+            out.audit(
+                plane::AUDIT_REJECTED,
+                "batch.create.file_not_found",
+                &frec.id,
+            )?;
+            respond_openai_error(
+                out,
+                404,
+                "input_file_id was not found for this API key",
+                "invalid_request_error",
+                Some("input_file_id"),
+                Some("file_not_found"),
+            )?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+        if frec.purpose != "batch" {
+            respond_openai_error(
+                out,
+                400,
+                "input_file_id must have purpose `batch`",
+                "invalid_request_error",
+                Some("input_file_id"),
+                Some("invalid_file_purpose"),
+            )?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+        if let Some(creq) = s.create_req.as_ref() {
+            if frec
+                .endpoint
+                .as_deref()
+                .is_some_and(|ep| ep != creq.endpoint)
+            {
+                respond_openai_error(
+                    out,
+                    400,
+                    "input_file_id endpoint does not match batch endpoint",
+                    "invalid_request_error",
+                    Some("endpoint"),
+                    Some("endpoint_mismatch"),
+                )?;
+                s.phase = Phase::Done;
+                return Ok(());
+            }
+        }
+        if self.settings.limits.max_estimated_tokens_per_batch > 0 {
+            let est_total = frec
+                .estimated_input_tokens
+                .saturating_add(frec.estimated_output_tokens);
+            if est_total > self.settings.limits.max_estimated_tokens_per_batch {
+                out.audit(plane::AUDIT_REJECTED, "batch.create.budget_cap", &frec.id)?;
+                respond_openai_error(
+                    out,
+                    400,
+                    "estimated batch tokens exceed gateway per-batch budget cap",
+                    "invalid_request_error",
+                    Some("input_file_id"),
+                    Some("batch_token_limit_exceeded"),
+                )?;
+                s.phase = Phase::Done;
+                return Ok(());
+            }
+        }
+        let chunks = if Protocol::parse(&frec.protocol) == Some(Protocol::Bedrock) {
+            0
+        } else {
+            frec.chunk_count
+        };
+        let fid = frec.id.clone();
+        s.file_rec = Some(frec);
+        if chunks > 0 {
+            s.phase = Phase::CreateBatchLookupChunks;
+            out.lookup(
+                plane::LK_CALLER | plane::LK_PREFIX,
+                chunks,
+                &chunk_prefix(&fid),
+            )?;
+        } else {
+            self.dispatch_create_batch(s, out)?;
+        }
+        Ok(())
+    }
+
+    fn handle_create_batch_lookup_chunks(
+        &self,
+        s: &mut Session,
+        hits: &[(&[u8], &[u8])],
+        out: &mut Out,
+    ) -> Res {
+        let Some(frec) = s.file_rec.as_ref() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let assembled = match assemble_staged_chunks(hits, &frec.id, frec.chunk_count, frec.bytes) {
+            Ok(buf) => buf,
+            Err(_) => {
+                respond_openai_error(
+                    out,
+                    404,
+                    "staged input file chunks are incomplete or expired",
+                    "invalid_request_error",
+                    Some("input_file_id"),
+                    Some("file_not_found"),
+                )?;
+                s.phase = Phase::Done;
+                return Ok(());
+            }
+        };
+        let Ok(text) = std::str::from_utf8(&assembled) else {
+            respond_openai_error(
+                out,
+                400,
+                "staged batch input file must be valid UTF-8 JSONL",
+                "invalid_request_error",
+                Some("input_file_id"),
+                Some("invalid_jsonl"),
+            )?;
+            s.phase = Phase::Done;
+            return Ok(());
+        };
+        let cap = usize::try_from(frec.item_count).unwrap_or(0);
+        let mut items = Vec::with_capacity(cap);
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match json::parse_str::<BatchInputLine>(trimmed) {
+                Ok(item) => items.push(item),
+                Err(e) => {
                     respond_openai_error(
                         out,
                         400,
-                        "staged batch input file must be valid UTF-8 JSONL",
+                        &format!("invalid JSONL item on line {}: {e}", idx + 1),
                         "invalid_request_error",
                         Some("input_file_id"),
                         Some("invalid_jsonl"),
                     )?;
                     s.phase = Phase::Done;
                     return Ok(());
-                };
-                let cap = usize::try_from(frec.item_count).unwrap_or(0);
-                let mut items = Vec::with_capacity(cap);
-                for (idx, line) in text.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    match json::parse_str::<BatchInputLine>(trimmed) {
-                        Ok(item) => items.push(item),
-                        Err(e) => {
-                            respond_openai_error(
-                                out,
-                                400,
-                                &format!("invalid JSONL item on line {}: {e}", idx + 1),
-                                "invalid_request_error",
-                                Some("input_file_id"),
-                                Some("invalid_jsonl"),
-                            )?;
-                            s.phase = Phase::Done;
-                            return Ok(());
-                        }
-                    }
                 }
-                s.items = items;
-                self.dispatch_create_batch(s, out)?;
-            }
-            Phase::ListBatches => {
-                let after = parse_query_param(&s.query, "after");
-                let limit = parse_query_param(&s.query, "limit")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(20)
-                    .clamp(1, 100);
-
-                let mut batches: Vec<BatchRecord> = Vec::new();
-                for (_, val) in hits {
-                    if let Ok(rec) = json::parse::<BatchRecord>(val) {
-                        batches.push(rec);
-                    }
-                }
-                batches.sort_by(|a, b| {
-                    b.created_at
-                        .cmp(&a.created_at)
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                let start = match after.as_deref() {
-                    None => 0,
-                    Some(aid) => match batches.iter().position(|b| b.id == aid) {
-                        Some(i) => i + 1,
-                        None => batches.len(),
-                    },
-                };
-                let slice = batches.get(start..).unwrap_or(&[]);
-                let has_more = slice.len() > limit;
-                let page: Vec<_> = slice.iter().take(limit).map(BatchRecord::to_wire).collect();
-                let resp = ListBatchesResponse {
-                    object: String::from("list"),
-                    first_id: page.first().map(|b| b.id.clone()),
-                    last_id: page.last().map(|b| b.id.clone()),
-                    data: page,
-                    has_more,
-                };
-                out.audit(plane::AUDIT_APPLIED, "batch.list", "caller_scope")?;
-                respond_json(out, 200, &resp)?;
-                s.phase = Phase::Done;
-            }
-            Phase::GetBatchLookup => {
-                let Some((_, val)) = hits.first() else {
-                    out.audit(
-                        plane::AUDIT_REJECTED,
-                        "batch.retrieve.not_found",
-                        &s.resource_id,
-                    )?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "No batch found with that ID",
-                        "invalid_request_error",
-                        Some("batch_id"),
-                        Some("batch_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                };
-                let brec: BatchRecord =
-                    json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                if brec.status.is_terminal() && brec.usage_settled {
-                    out.audit(plane::AUDIT_APPLIED, "batch.retrieve", &brec.id)?;
-                    respond_json(out, 200, &brec.to_wire())?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                }
-                let up = brec.upstream_name.clone();
-                s.batch_rec = Some(brec);
-                s.phase = Phase::GetBatchUpstream;
-                out.forward(0)?;
-                out.fact_text(plane::W_UPSTREAM, &up)?;
-            }
-            Phase::CancelBatchLookup => {
-                let Some((_, val)) = hits.first() else {
-                    out.audit(
-                        plane::AUDIT_REJECTED,
-                        "batch.cancel.not_found",
-                        &s.resource_id,
-                    )?;
-                    respond_openai_error(
-                        out,
-                        404,
-                        "No batch found with that ID",
-                        "invalid_request_error",
-                        Some("batch_id"),
-                        Some("batch_not_found"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                };
-                let brec: BatchRecord =
-                    json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                if brec.status.is_terminal() {
-                    respond_openai_error(
-                        out,
-                        409,
-                        "Cannot cancel a batch that has already reached a terminal state",
-                        "invalid_request_error",
-                        Some("batch_id"),
-                        Some("batch_already_terminal"),
-                    )?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                }
-                let up = brec.upstream_name.clone();
-                s.batch_rec = Some(brec);
-                s.phase = Phase::CancelBatchUpstream;
-                out.forward(0)?;
-                out.fact_text(plane::W_UPSTREAM, &up)?;
-            }
-            Phase::RecoverLookup => {
-                let Some((_, val)) = hits.first() else {
-                    out.finish()?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                };
-                let brec: BatchRecord =
-                    json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                if brec.usage_settled {
-                    out.finish()?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                }
-                let up = brec.upstream_name.clone();
-                s.batch_rec = Some(brec);
-                s.phase = Phase::RecoverUpstream;
-                out.forward(0)?;
-                out.fact_text(plane::W_UPSTREAM, &up)?;
-            }
-            _ => {
-                let _ = cx;
             }
         }
-
-        Ok(())
+        s.items = items;
+        self.dispatch_create_batch(s, out)
     }
 
     fn dispatch_create_batch(&self, s: &mut Session, out: &mut Out) -> Res {
@@ -1947,8 +1852,9 @@ impl BatchPlane {
 
     fn handle_upstream_piece(&self, cx: Ctx, s: &mut Session, p: Piece, out: &mut Out) -> Res {
         if p.flags & plane::P_ERROR != 0 {
-            s.upstream_body.clear();
+            s.upstream_body = Vec::new();
             s.upstream_overflow = false;
+            s.upstream_output_gate_overflow = false;
             out.attempt(
                 plane::ATT_RETRY,
                 plane::FC_SERVER,
@@ -1966,13 +1872,10 @@ impl BatchPlane {
         }
         if p.flags & plane::P_BODY != 0 && !p.bytes.is_empty() {
             let status = s.upstream_status;
-            let skip = s.phase == Phase::DeleteFileUpstream
-                || status == 0
-                || status == 401
-                || status == 403
-                || status == 429
-                || status >= 500
-                || !(200..300).contains(&status) && !(400..500).contains(&status);
+            let skip = (s.phase == Phase::DeleteFileUpstream
+                && (200..300).contains(&status)
+                && s.target_protocol != Some(Protocol::OpenAi))
+                || matches!(status, 0 | 300..=399 | 401 | 403 | 429 | 500..);
             if !skip {
                 if (400..500).contains(&status) {
                     const ERR_CAP: usize = 64 * 1024;
@@ -1986,19 +1889,37 @@ impl BatchPlane {
                         }
                     }
                 } else {
-                    let cap = match s.phase {
-                        Phase::FileContentUpstream | Phase::RecoverAnthropicResults => {
-                            self.settings.limits.max_file_bytes
+                    let raw_passthrough_gate = s.phase == Phase::FileContentUpstream
+                        && s.want_output_gate
+                        && s.file_rec.as_ref().is_some_and(|f| {
+                            Protocol::parse(&f.protocol) == Some(Protocol::OpenAi)
+                                || f.purpose != "batch_output"
+                        });
+                    if raw_passthrough_gate {
+                        if s.upstream_output_gate_overflow
+                            || s.upstream_body.len().saturating_add(p.bytes.len())
+                                > MAX_PROJECTION_BYTES
+                        {
+                            s.upstream_body = Vec::new();
+                            s.upstream_output_gate_overflow = true;
+                        } else {
+                            s.upstream_body.extend_from_slice(p.bytes);
                         }
-                        _ => 4 * 1024 * 1024,
-                    };
-                    if s.upstream_overflow
-                        || s.upstream_body.len().saturating_add(p.bytes.len()) > cap
-                    {
-                        s.upstream_body.clear();
-                        s.upstream_overflow = true;
                     } else {
-                        s.upstream_body.extend_from_slice(p.bytes);
+                        let cap = match s.phase {
+                            Phase::FileContentUpstream | Phase::RecoverAnthropicResults => {
+                                self.settings.limits.max_file_bytes
+                            }
+                            _ => 4 * 1024 * 1024,
+                        };
+                        if s.upstream_overflow
+                            || s.upstream_body.len().saturating_add(p.bytes.len()) > cap
+                        {
+                            s.upstream_body = Vec::new();
+                            s.upstream_overflow = true;
+                        } else {
+                            s.upstream_body.extend_from_slice(p.bytes);
+                        }
                     }
                 }
             }
@@ -2037,11 +1958,18 @@ impl BatchPlane {
                 0,
                 "upstream client error",
             )?;
+            if s.phase == Phase::DeleteFileUpstream && status == 404 {
+                out.delete(plane::LK_CALLER, &file_key(&s.resource_id))?;
+                out.audit(
+                    plane::AUDIT_REJECTED,
+                    "file.delete.not_found",
+                    &s.resource_id,
+                )?;
+            }
             if s.is_recovery {
                 out.finish()?;
             } else {
-                let err_bytes =
-                    normalize_upstream_error(&s.target_protocol, status, &s.upstream_body);
+                let err_bytes = normalize_upstream_error(s.target_protocol, &s.upstream_body);
                 out.respond(status, 0)?;
                 out.pair("content-type", CONTENT_TYPE_JSON)?;
                 out.body(&err_bytes)?;
@@ -2072,8 +2000,19 @@ impl BatchPlane {
             s.phase = Phase::Done;
             return Ok(());
         }
+        if s.upstream_output_gate_overflow {
+            s.upstream_body = Vec::new();
+            let fid = s
+                .file_rec
+                .as_ref()
+                .map(|f| f.id.as_str())
+                .unwrap_or(&s.resource_id);
+            respond_output_gate_limit(out, fid)?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
         if s.upstream_overflow {
-            s.upstream_body.clear();
+            s.upstream_body = Vec::new();
             out.attempt(
                 plane::ATT_RELAY,
                 plane::FC_SERVER,
@@ -2101,154 +2040,230 @@ impl BatchPlane {
         let now = cx.services().now_s();
 
         match s.phase {
-            Phase::UploadForward => {
-                let Some(upload) = s.upload.as_ref() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                let upload_ttl = upload
-                    .expires_after_seconds
-                    .map(|secs| secs.clamp(60, MAX_RECORD_TTL_SECS))
-                    .unwrap_or(ttl);
-                let (file_id, upstream_id, wire_file) = if s.target_protocol == "openai" {
-                    let parsed: OpenAIFile = match json::parse(&s.upstream_body) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            fail_bad_gateway(
-                                out,
-                                s.is_recovery,
-                                "upstream returned malformed file object",
-                            )?;
-                            s.phase = Phase::Done;
-                            return Ok(());
-                        }
-                    };
-                    if !is_safe_path_id(&parsed.id) {
-                        fail_bad_gateway(
-                            out,
-                            s.is_recovery,
-                            "upstream returned invalid file identifier",
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                    if parsed.purpose != upload.purpose {
-                        fail_bad_gateway(
-                            out,
-                            s.is_recovery,
-                            "upstream returned mismatched file purpose",
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                    (parsed.id.clone(), parsed.id.clone(), parsed)
-                } else {
-                    // Gemini Files API returns `{"file":{"name":"files/abc", ...}}`.
-                    let val: json::Value = match json::parse(&s.upstream_body) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            fail_bad_gateway(
-                                out,
-                                s.is_recovery,
-                                "upstream returned malformed Gemini file object",
-                            )?;
-                            s.phase = Phase::Done;
-                            return Ok(());
-                        }
-                    };
-                    let Some(up_id) = val
-                        .get("file")
-                        .and_then(|f| f.get("name"))
-                        .and_then(json::Value::as_str)
-                        .filter(|name| name.starts_with("files/") && is_safe_resource_ref(name))
-                        .map(str::to_owned)
-                    else {
-                        fail_bad_gateway(
-                            out,
-                            s.is_recovery,
-                            "upstream returned invalid Gemini file name",
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    };
-                    let fid = mint_id(cx, "file-");
-                    let wf = OpenAIFile {
-                        id: fid.clone(),
-                        object: String::from("file"),
-                        bytes: Some(upload.content.len() as u64),
-                        created_at: now,
-                        expires_at: Some(now.saturating_add(upload_ttl)),
-                        filename: upload.filename.clone(),
-                        purpose: upload.purpose.clone(),
-                        status: String::from("processed"),
-                        status_details: None,
-                    };
-                    (fid, up_id, wf)
-                };
-
-                let rec = FileRecord {
-                    id: file_id.clone(),
-                    upstream_id,
-                    upstream_name: s.target_upstream.clone(),
-                    protocol: s.target_protocol.clone(),
-                    filename: wire_file.filename.clone(),
-                    purpose: upload.purpose.clone(),
-                    bytes: wire_file.bytes.unwrap_or(upload.content.len() as u64),
-                    sha256_hex: s.upload_sha256_hex.clone(),
-                    created_at: wire_file.created_at,
-                    expires_at: wire_file.expires_at,
-                    item_count: s.upload_item_count,
-                    primary_model: s.upload_primary_model.clone(),
-                    endpoint: s.upload_endpoint.clone(),
-                    estimated_input_tokens: s.upload_est_in,
-                    estimated_output_tokens: s.upload_est_out,
-                    chunk_count: 0,
-                    inline_only: false,
-                    local_delete_only: false,
-                    pii_findings: s.upload_pii_findings,
-                    results_path: None,
-                    is_error_projection: false,
-                    work_ref: None,
-                    usage_settled: false,
-                };
-                let rec_json = json::to_vec(&rec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-                out.store(plane::LK_CALLER, upload_ttl, &file_key(&file_id), &rec_json)?;
-                out.fact_text(FACT_PROVIDER, &s.target_protocol)?;
-                out.audit(plane::AUDIT_APPLIED, "file.upload", &file_id)?;
-                respond_json(out, 200, &wire_file)?;
-                s.phase = Phase::Done;
-            }
-            Phase::DeleteFileUpstream => {
-                let fid = s.resource_id.clone();
-                out.delete(plane::LK_CALLER, &file_key(&fid))?;
-                out.audit(plane::AUDIT_APPLIED, "file.delete", &fid)?;
-                respond_json(
-                    out,
-                    200,
-                    &DeleteFileResponse {
-                        id: fid,
-                        object: String::from("file"),
-                        deleted: true,
-                    },
-                )?;
-                s.phase = Phase::Done;
-            }
+            Phase::UploadForward => self.handle_upload_response(cx, s, out, ttl),
+            Phase::DeleteFileUpstream => handle_delete_file_response(s, out),
             Phase::FileContentUpstream => {
-                let Some(frec) = s.file_rec.as_ref() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
+                self.handle_file_content_response(cx, s, out, ttl, active_batch_ttl)
+            }
+            Phase::CreateBatchUpstream => {
+                self.handle_create_batch_response(cx, s, out, now, ttl, active_batch_ttl)
+            }
+            Phase::GetBatchUpstream | Phase::CancelBatchUpstream | Phase::RecoverUpstream => {
+                self.handle_poll_or_cancel_response(cx, s, out, now, ttl, active_batch_ttl)
+            }
+            Phase::RecoverAnthropicResults => {
+                self.handle_recover_anthropic_results_response(cx, s, out, ttl)
+            }
+            Phase::Done
+            | Phase::ListFiles
+            | Phase::GetFile
+            | Phase::DeleteFileLookup
+            | Phase::FileContentLookup
+            | Phase::FileContentLookupBatch
+            | Phase::FileContentLookupChunks
+            | Phase::CreateBatchLookupFile
+            | Phase::CreateBatchLookupChunks
+            | Phase::ListBatches
+            | Phase::GetBatchLookup
+            | Phase::CancelBatchLookup
+            | Phase::RecoverLookup => Ok(()),
+        }
+    }
+
+    fn handle_upload_response(&self, cx: Ctx, s: &mut Session, out: &mut Out, ttl: u64) -> Res {
+        let _ = self;
+        let Some(upload) = s.upload.as_ref() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let Some(proto) = s.target_protocol else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let now = cx.services().now_s();
+        let upload_ttl = upload
+            .expires_after_seconds
+            .map(|secs| secs.clamp(MIN_EXPIRES_AFTER_SECS, MAX_RECORD_TTL_SECS))
+            .unwrap_or(ttl);
+        let (file_id, upstream_id, wire_file) = match proto {
+            Protocol::OpenAi => {
+                let mut parsed: OpenAIFile = match json::parse(&s.upstream_body) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        fail_bad_gateway(
+                            out,
+                            s.is_recovery,
+                            "upstream returned malformed file object",
+                        )?;
+                        s.phase = Phase::Done;
+                        return Ok(());
+                    }
                 };
-                let raw_body = std::mem::take(&mut s.upstream_body);
-                let mut settled_now = false;
-                let body_bytes = if frec.protocol == "anthropic" {
+                if !is_safe_path_id(&parsed.id) {
+                    fail_bad_gateway(
+                        out,
+                        s.is_recovery,
+                        "upstream returned invalid file identifier",
+                    )?;
+                    s.phase = Phase::Done;
+                    return Ok(());
+                }
+                if parsed.purpose != upload.purpose {
+                    fail_bad_gateway(
+                        out,
+                        s.is_recovery,
+                        "upstream returned mismatched file purpose",
+                    )?;
+                    s.phase = Phase::Done;
+                    return Ok(());
+                }
+                truncate_utf8(&mut parsed.filename, 255);
+                (parsed.id.clone(), parsed.id.clone(), parsed)
+            }
+            Protocol::Gemini => {
+                let val: json::Value = match json::parse(&s.upstream_body) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        fail_bad_gateway(
+                            out,
+                            s.is_recovery,
+                            "upstream returned malformed Gemini file object",
+                        )?;
+                        s.phase = Phase::Done;
+                        return Ok(());
+                    }
+                };
+                let Some(up_id) = val
+                    .get("file")
+                    .and_then(|f| f.get("name"))
+                    .and_then(json::Value::as_str)
+                    .filter(|name| is_safe_gemini_resource(name, "files/"))
+                    .map(str::to_owned)
+                else {
+                    fail_bad_gateway(
+                        out,
+                        s.is_recovery,
+                        "upstream returned invalid Gemini file name",
+                    )?;
+                    s.phase = Phase::Done;
+                    return Ok(());
+                };
+                let fid = mint_id(cx, "file-");
+                let wf = OpenAIFile {
+                    id: fid.clone(),
+                    object: String::from("file"),
+                    bytes: Some(upload.content.len() as u64),
+                    created_at: now,
+                    expires_at: Some(now.saturating_add(upload_ttl)),
+                    filename: upload.filename.clone(),
+                    purpose: upload.purpose.clone(),
+                    status: String::from("processed"),
+                    status_details: None,
+                };
+                (fid, up_id, wf)
+            }
+            Protocol::Anthropic | Protocol::Bedrock => {
+                return Err(Fail::failed(failed::F_INTERNAL));
+            }
+        };
+
+        let rec = FileRecord {
+            id: file_id.clone(),
+            upstream_id,
+            upstream_name: s.target_upstream.clone(),
+            protocol: proto.as_str().to_owned(),
+            filename: upload.filename.clone(),
+            purpose: upload.purpose.clone(),
+            bytes: wire_file.bytes.unwrap_or(upload.content.len() as u64),
+            sha256_hex: sha256_hex(cx, &upload.content),
+            created_at: wire_file.created_at,
+            expires_at: wire_file.expires_at,
+            item_count: s.upload_item_count,
+            primary_model: s.upload_primary_model.clone(),
+            endpoint: s.upload_endpoint.clone(),
+            estimated_input_tokens: s.upload_est_in,
+            estimated_output_tokens: s.upload_est_out,
+            chunk_count: 0,
+            inline_only: false,
+            local_delete_only: false,
+            pii_findings: s.upload_pii_findings,
+            results_path: None,
+            is_error_projection: false,
+            batch_id: None,
+            work_ref: None,
+            usage_settled: false,
+        };
+        let rec_json = json::to_vec(&rec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+        if rec_json.len() > INLINE_CHUNK_BYTES {
+            fail_bad_gateway(
+                out,
+                s.is_recovery,
+                "file metadata record exceeds store limit",
+            )?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+        out.store(plane::LK_CALLER, upload_ttl, &file_key(&file_id), &rec_json)?;
+        out.fact_text(FACT_PROVIDER, proto.as_str())?;
+        out.audit(plane::AUDIT_APPLIED, "file.upload", &file_id)?;
+        respond_json(out, 200, &wire_file)?;
+        s.phase = Phase::Done;
+        Ok(())
+    }
+
+    fn handle_file_content_response(
+        &self,
+        cx: Ctx,
+        s: &mut Session,
+        out: &mut Out,
+        ttl: u64,
+        active_batch_ttl: u64,
+    ) -> Res {
+        let Some(frec) = s.file_rec.clone() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let raw_body = std::mem::take(&mut s.upstream_body);
+        let now = cx.services().now_s();
+        let max_output_bytes = if s.want_output_gate {
+            MAX_PROJECTION_BYTES
+        } else {
+            self.settings.limits.max_file_bytes
+        };
+        let limits = ResultsLimits {
+            max_output_bytes,
+            max_lines: self.settings.limits.max_requests_per_batch,
+        };
+        let endpoint = frec.endpoint.as_deref().unwrap_or("/v1/chat/completions");
+
+        let mut settled_now = false;
+        let mut settled_usage = None::<BatchUsage>;
+        let body_bytes = if frec.purpose == "batch_output" {
+            match Protocol::parse(&frec.protocol) {
+                Some(Protocol::Anthropic) => {
                     let model = frec.primary_model.as_deref().unwrap_or("claude");
-                    let (projected, usage, cache_write_tokens) =
+                    let (projected, usage, cache_write_tokens, succeeded_count) =
                         match translate_anthropic_results_projection(
                             &raw_body,
                             model,
+                            endpoint,
                             frec.created_at,
                             frec.is_error_projection,
+                            limits,
                         ) {
                             Ok(res) => res,
-                            Err(_) => {
+                            Err(ResultsError::OutputLimitExceeded) => {
+                                if s.want_output_gate {
+                                    respond_output_gate_limit(out, &frec.id)?;
+                                } else {
+                                    fail_bad_gateway_code(
+                                        out,
+                                        s.is_recovery,
+                                        "upstream batch response exceeded gateway size limit",
+                                        "upstream_response_too_large",
+                                    )?;
+                                }
+                                s.phase = Phase::Done;
+                                return Ok(());
+                            }
+                            Err(ResultsError::Malformed(_)) => {
                                 fail_bad_gateway(
                                     out,
                                     s.is_recovery,
@@ -2258,6 +2273,15 @@ impl BatchPlane {
                                 return Ok(());
                             }
                         };
+                    if !frec.is_error_projection && frec.item_count > 0 && succeeded_count == 0 {
+                        fail_bad_gateway(
+                            out,
+                            s.is_recovery,
+                            "Anthropic results JSONL contained no succeeded items",
+                        )?;
+                        s.phase = Phase::Done;
+                        return Ok(());
+                    }
                     if !frec.is_error_projection && !frec.usage_settled {
                         if let Some(wref) = frec.work_ref.as_deref() {
                             emit_run_usage(
@@ -2272,19 +2296,37 @@ impl BatchPlane {
                                 },
                             )?;
                             settled_now = true;
+                            settled_usage = Some(usage);
                         }
                     }
                     projected
-                } else if frec.protocol == "gemini" {
+                }
+                Some(Protocol::Gemini) => {
                     let model = frec.primary_model.as_deref().unwrap_or("gemini");
                     match translate_gemini_results_projection(
                         &raw_body,
                         model,
+                        endpoint,
                         frec.created_at,
                         frec.is_error_projection,
+                        limits,
                     ) {
                         Ok((projected, _usage)) => projected,
-                        Err(_) => {
+                        Err(ResultsError::OutputLimitExceeded) => {
+                            if s.want_output_gate {
+                                respond_output_gate_limit(out, &frec.id)?;
+                            } else {
+                                fail_bad_gateway_code(
+                                    out,
+                                    s.is_recovery,
+                                    "upstream batch response exceeded gateway size limit",
+                                    "upstream_response_too_large",
+                                )?;
+                            }
+                            s.phase = Phase::Done;
+                            return Ok(());
+                        }
+                        Err(ResultsError::Malformed(_)) => {
                             fail_bad_gateway(
                                 out,
                                 s.is_recovery,
@@ -2294,421 +2336,756 @@ impl BatchPlane {
                             return Ok(());
                         }
                     }
-                } else {
-                    raw_body
-                };
-
-                let update_bytes =
-                    frec.purpose == "batch_output" && frec.bytes == 0 && !body_bytes.is_empty();
-                if settled_now || update_bytes {
-                    let mut updated_frec = frec.clone();
-                    if update_bytes {
-                        updated_frec.bytes = body_bytes.len() as u64;
-                    }
-                    if settled_now {
-                        updated_frec.usage_settled = true;
-                    }
-                    if let Ok(fjson) = json::to_vec(&updated_frec) {
-                        if fjson.len() <= INLINE_CHUNK_BYTES {
-                            let rem_ttl = updated_frec
-                                .expires_at
-                                .map(|exp| exp.saturating_sub(now).max(60))
-                                .unwrap_or(ttl);
-                            out.store(
-                                plane::LK_CALLER,
-                                rem_ttl,
-                                &file_key(&updated_frec.id),
-                                &fjson,
-                            )?;
-                        }
-                    }
                 }
-
-                respond_file_content(out, &frec.id, s.want_output_gate, &body_bytes)?;
-                s.phase = Phase::Done;
+                Some(Protocol::OpenAi | Protocol::Bedrock) | None => raw_body,
             }
-            Phase::CreateBatchUpstream => {
-                let Some(creq) = s.create_req.as_ref() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                let Some(frec) = s.file_rec.as_ref() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                let tr = match translate_batch_response(
-                    &s.target_protocol,
-                    &BatchResponseCtx {
-                        busbar_batch_id: &s.pending_busbar_id,
-                        input_file_id: &creq.input_file_id,
-                        endpoint: &creq.endpoint,
-                        model: frec.primary_model.as_deref(),
-                        completion_window: &creq.completion_window,
-                        metadata: creq.metadata.as_ref(),
-                        now_s: now,
-                    },
-                    &s.upstream_body,
-                ) {
-                    Ok(tr) => tr,
-                    Err(_) => {
-                        fail_bad_gateway(
-                            out,
-                            s.is_recovery,
-                            "upstream returned malformed batch response",
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                };
+        } else {
+            raw_body
+        };
 
-                let mut brec = batch_record_from_wire(
-                    &tr.batch,
-                    &tr.upstream_id,
-                    &s.target_upstream,
-                    &s.target_protocol,
-                    s.work_ref.clone(),
-                    tr.results_path.clone(),
-                    false,
-                );
-                if brec.request_counts.total == 0 && frec.item_count > 0 {
-                    brec.request_counts = BatchRequestCounts {
-                        total: frec.item_count,
-                        completed: 0,
-                        failed: 0,
-                    };
-                }
-                let defer_anthropic_usage = brec.protocol == "anthropic"
-                    && brec.status.is_terminal()
-                    && brec.request_counts.completed > 0
-                    && brec.usage.is_none()
-                    && brec.results_path.is_some();
-                let should_settle =
-                    brec.status.is_terminal() && !brec.usage_settled && !defer_anthropic_usage;
-                let settle_wref = if should_settle {
-                    brec.work_ref.clone()
-                } else {
-                    None
-                };
-                if settle_wref.is_some() {
-                    brec.usage_settled = true;
-                }
+        if settled_now {
+            if let Some(mut brec) = s.batch_rec.take() {
+                brec.usage = settled_usage;
+                brec.usage_settled = true;
                 let rec_json = encode_batch_record(&mut brec)?;
-                if let Some(fid) = brec.output_file_id.as_deref() {
-                    register_batch_result_file(
-                        out,
-                        &brec,
-                        ResultFileCtx {
-                            fid,
-                            is_err: false,
-                            now,
-                            ttl,
-                        },
-                    )?;
-                }
-                if let Some(fid) = brec.error_file_id.as_deref() {
-                    register_batch_result_file(
-                        out,
-                        &brec,
-                        ResultFileCtx {
-                            fid,
-                            is_err: true,
-                            now,
-                            ttl,
-                        },
-                    )?;
-                }
-                if let Some(wref) = settle_wref.as_deref() {
-                    emit_run_usage(
-                        cx,
-                        out,
-                        &UsageSettlement {
-                            work_ref: wref,
-                            evidence_bytes: &s.upstream_body,
-                            usage: brec.usage.as_ref(),
-                            cache_write_tokens: 0,
-                            completed_requests: brec.request_counts.completed,
-                        },
-                    )?;
-                }
-                let store_flags = if brec.status.is_terminal() {
-                    plane::LK_CALLER | plane::LK_RETAIN
-                } else {
-                    plane::LK_CALLER
-                };
-                let store_ttl = if brec.status.is_terminal() {
-                    ttl
-                } else {
-                    active_batch_ttl
-                };
-                out.store(store_flags, store_ttl, &batch_key(&brec.id), &rec_json)?;
-                out.fact_text(FACT_PROVIDER, &s.target_protocol)?;
-                out.audit(plane::AUDIT_APPLIED, "batch.create", &brec.id)?;
-                respond_json(out, 200, &brec.to_wire())?;
-                s.batch_created = true;
-                s.phase = Phase::Done;
+                persist_batch_record(out, &brec, &rec_json, ttl, active_batch_ttl)?;
             }
-            Phase::GetBatchUpstream | Phase::CancelBatchUpstream | Phase::RecoverUpstream => {
-                let Some(prev) = s.batch_rec.clone() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                if s.phase == Phase::CancelBatchUpstream
-                    && is_empty_provider_cancel_ack(&prev.protocol, &s.upstream_body)
-                {
-                    let mut updated = prev;
-                    if !updated.status.is_terminal() {
-                        updated.status = BatchStatus::Cancelling;
-                        updated.cancelling_at = updated.cancelling_at.or(Some(now));
-                    }
-                    let rec_json = encode_batch_record(&mut updated)?;
-                    out.store(
-                        plane::LK_CALLER,
-                        active_batch_ttl,
-                        &batch_key(&updated.id),
-                        &rec_json,
-                    )?;
-                    out.audit(plane::AUDIT_APPLIED, "batch.cancel", &updated.id)?;
-                    respond_json(out, 200, &updated.to_wire())?;
-                    s.phase = Phase::Done;
-                    return Ok(());
-                }
-                let tr = match translate_batch_response(
-                    &prev.protocol,
-                    &BatchResponseCtx {
-                        busbar_batch_id: &prev.id,
-                        input_file_id: &prev.input_file_id,
-                        endpoint: &prev.endpoint,
-                        model: prev.model.as_deref(),
-                        completion_window: &prev.completion_window,
-                        metadata: prev.metadata.as_ref(),
-                        now_s: now,
-                    },
-                    &s.upstream_body,
-                ) {
-                    Ok(tr) => tr,
-                    Err(_) => {
-                        fail_bad_gateway(
-                            out,
-                            s.is_recovery,
-                            "upstream returned malformed batch response",
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                };
-
-                let mut updated = batch_record_from_wire(
-                    &tr.batch,
-                    &tr.upstream_id,
-                    &prev.upstream_name,
-                    &prev.protocol,
-                    prev.work_ref.clone().or_else(|| s.work_ref.clone()),
-                    tr.results_path.or_else(|| prev.results_path.clone()),
-                    prev.usage_settled,
-                );
-                apply_monotonic_prev(&prev, &mut updated);
-
-                let defer_anthropic_usage = updated.protocol == "anthropic"
-                    && updated.status.is_terminal()
-                    && !updated.usage_settled
-                    && updated.request_counts.completed > 0
-                    && updated.usage.is_none()
-                    && updated.results_path.is_some();
-
-                if s.phase == Phase::RecoverUpstream && defer_anthropic_usage {
-                    let rec_json = encode_batch_record(&mut updated)?;
-                    if updated.output_file_id != prev.output_file_id {
-                        if let Some(fid) = updated.output_file_id.as_deref() {
-                            register_batch_result_file(
-                                out,
-                                &updated,
-                                ResultFileCtx {
-                                    fid,
-                                    is_err: false,
-                                    now,
-                                    ttl,
-                                },
-                            )?;
-                        }
-                    }
-                    if updated.error_file_id != prev.error_file_id {
-                        if let Some(fid) = updated.error_file_id.as_deref() {
-                            register_batch_result_file(
-                                out,
-                                &updated,
-                                ResultFileCtx {
-                                    fid,
-                                    is_err: true,
-                                    now,
-                                    ttl,
-                                },
-                            )?;
-                        }
-                    }
-                    out.store(
-                        plane::LK_CALLER | plane::LK_RETAIN,
-                        ttl,
-                        &batch_key(&updated.id),
-                        &rec_json,
-                    )?;
-                    let results_path = updated.results_path.clone().unwrap_or_default();
-                    s.batch_rec = Some(updated);
-                    s.upstream_status = 0;
-                    s.upstream_body.clear();
-                    s.upstream_overflow = false;
-                    s.upstream_truncated_err = false;
-                    s.phase = Phase::RecoverAnthropicResults;
-                    out.up_new(1, plane::CARRIER_DEFAULT, plane::OUTBOUND_DEFAULT)?;
-                    out.method("GET")?;
-                    out.path(&join_path(&s.target_base_path, &results_path))?;
-                    out.pair("anthropic-version", s.target_anthropic_version.as_bytes())?;
-                    out.up_end()?;
-                    return Ok(());
-                }
-
-                let should_settle = updated.status.is_terminal()
-                    && !updated.usage_settled
-                    && !defer_anthropic_usage;
-                let settle_wref = if should_settle {
-                    updated.work_ref.clone()
-                } else {
-                    None
-                };
-                if settle_wref.is_some() {
-                    updated.usage_settled = true;
-                }
-                let rec_json = encode_batch_record(&mut updated)?;
-
-                // Register ownership of output/error files only when newly populated so deleted
-                // files are never resurrected and `created_at` is never overwritten.
-                if updated.output_file_id != prev.output_file_id {
-                    if let Some(fid) = updated.output_file_id.as_deref() {
-                        register_batch_result_file(
-                            out,
-                            &updated,
-                            ResultFileCtx {
-                                fid,
-                                is_err: false,
-                                now,
-                                ttl,
-                            },
-                        )?;
-                    }
-                }
-                if updated.error_file_id != prev.error_file_id {
-                    if let Some(fid) = updated.error_file_id.as_deref() {
-                        register_batch_result_file(
-                            out,
-                            &updated,
-                            ResultFileCtx {
-                                fid,
-                                is_err: true,
-                                now,
-                                ttl,
-                            },
-                        )?;
-                    }
-                }
-
-                // Settle durable work usage ONCE when entering a terminal state.
-                if let Some(wref) = settle_wref.as_deref() {
-                    emit_run_usage(
-                        cx,
-                        out,
-                        &UsageSettlement {
-                            work_ref: wref,
-                            evidence_bytes: &s.upstream_body,
-                            usage: updated.usage.as_ref(),
-                            cache_write_tokens: 0,
-                            completed_requests: updated.request_counts.completed,
-                        },
-                    )?;
-                }
-
-                let store_flags = if updated.status.is_terminal() {
-                    plane::LK_CALLER | plane::LK_RETAIN
-                } else {
-                    plane::LK_CALLER
-                };
-                let store_ttl = if updated.status.is_terminal() {
-                    ttl
-                } else {
-                    active_batch_ttl
-                };
-                out.store(store_flags, store_ttl, &batch_key(&updated.id), &rec_json)?;
-
-                let action = match s.phase {
-                    Phase::CancelBatchUpstream => "batch.cancel",
-                    Phase::RecoverUpstream => "batch.recover",
-                    _ => "batch.retrieve",
-                };
-                out.audit(plane::AUDIT_APPLIED, action, &updated.id)?;
-
-                if s.is_recovery {
-                    out.finish()?;
-                } else {
-                    respond_json(out, 200, &updated.to_wire())?;
-                }
-                s.phase = Phase::Done;
-            }
-            Phase::RecoverAnthropicResults => {
-                let Some(mut updated) = s.batch_rec.clone() else {
-                    return Err(Fail::failed(failed::F_INTERNAL));
-                };
-                let raw_body = std::mem::take(&mut s.upstream_body);
-                let model = updated.model.as_deref().unwrap_or("claude");
-                let (_, usage, cache_write_tokens) = match translate_anthropic_results_projection(
-                    &raw_body,
-                    model,
-                    updated.created_at,
-                    false,
-                ) {
-                    Ok(res) => res,
-                    Err(_) => {
-                        fail_bad_gateway(
-                            out,
-                            true,
-                            "upstream returned malformed Anthropic results JSONL",
-                        )?;
-                        s.phase = Phase::Done;
-                        return Ok(());
-                    }
-                };
-                updated.usage = Some(usage);
-                let settle_wref = if !updated.usage_settled {
-                    updated.work_ref.clone()
-                } else {
-                    None
-                };
-                if settle_wref.is_some() {
-                    updated.usage_settled = true;
-                }
-                let rec_json = encode_batch_record(&mut updated)?;
-                if let Some(wref) = settle_wref.as_deref() {
-                    emit_run_usage(
-                        cx,
-                        out,
-                        &UsageSettlement {
-                            work_ref: wref,
-                            evidence_bytes: &raw_body,
-                            usage: updated.usage.as_ref(),
-                            cache_write_tokens,
-                            completed_requests: updated.request_counts.completed,
-                        },
-                    )?;
-                }
-                out.store(
-                    plane::LK_CALLER | plane::LK_RETAIN,
-                    ttl,
-                    &batch_key(&updated.id),
-                    &rec_json,
-                )?;
-                out.audit(plane::AUDIT_APPLIED, "batch.recover", &updated.id)?;
-                out.finish()?;
-                s.phase = Phase::Done;
-            }
-            _ => {}
         }
 
+        let update_bytes =
+            frec.purpose == "batch_output" && frec.bytes == 0 && !body_bytes.is_empty();
+        if settled_now || update_bytes || s.sync_file_settled {
+            let mut updated_frec = frec.clone();
+            if update_bytes {
+                updated_frec.bytes = body_bytes.len() as u64;
+            }
+            if settled_now || s.sync_file_settled {
+                updated_frec.usage_settled = true;
+            }
+            let rem_ttl = updated_frec
+                .expires_at
+                .map(|exp| exp.saturating_sub(now).max(60))
+                .unwrap_or(ttl);
+            commit_file_update_if_present(out, &updated_frec, rem_ttl)?;
+        }
+
+        respond_file_content(out, &frec.id, s.want_output_gate, &body_bytes)?;
+        s.phase = Phase::Done;
         Ok(())
     }
+
+    fn handle_create_batch_response(
+        &self,
+        cx: Ctx,
+        s: &mut Session,
+        out: &mut Out,
+        now: u64,
+        ttl: u64,
+        active_batch_ttl: u64,
+    ) -> Res {
+        let _ = self;
+        let Some(creq) = s.create_req.as_ref() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let Some(frec) = s.file_rec.as_ref() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let Some(proto) = s.target_protocol else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let tr = match translate_batch_response(
+            proto.as_str(),
+            &BatchResponseCtx {
+                busbar_batch_id: &s.pending_busbar_id,
+                input_file_id: &creq.input_file_id,
+                endpoint: &creq.endpoint,
+                model: frec.primary_model.as_deref(),
+                completion_window: &creq.completion_window,
+                metadata: creq.metadata.as_ref(),
+                now_s: now,
+            },
+            &s.upstream_body,
+        ) {
+            Ok(tr) => tr,
+            Err(_) => {
+                fail_bad_gateway(
+                    out,
+                    s.is_recovery,
+                    "upstream returned malformed batch response",
+                )?;
+                s.phase = Phase::Done;
+                return Ok(());
+            }
+        };
+
+        let mut brec = batch_record_from_wire(
+            &tr.batch,
+            &tr.upstream_id,
+            &s.target_upstream,
+            proto.as_str(),
+            s.work_ref.clone(),
+            tr.results_path.clone(),
+            false,
+        );
+        if brec.request_counts.total == 0 && frec.item_count > 0 {
+            brec.request_counts = BatchRequestCounts {
+                total: frec.item_count,
+                completed: 0,
+                failed: 0,
+            };
+        }
+        let defer_anthropic_usage = should_defer_anthropic_usage(&brec);
+        let should_settle =
+            brec.status.is_terminal() && !brec.usage_settled && !defer_anthropic_usage;
+        let settle_wref = should_settle.then(|| brec.work_ref.clone()).flatten();
+        if settle_wref.is_some() {
+            brec.usage_settled = true;
+        }
+        let rec_json = encode_batch_record(&mut brec)?;
+        register_new_result_files(out, None, &brec, now, ttl)?;
+        if let Some(wref) = settle_wref.as_deref() {
+            emit_run_usage(
+                cx,
+                out,
+                &UsageSettlement {
+                    work_ref: wref,
+                    evidence_bytes: &s.upstream_body,
+                    usage: brec.usage.as_ref(),
+                    cache_write_tokens: 0,
+                    completed_requests: brec.request_counts.completed,
+                },
+            )?;
+        }
+        persist_batch_record(out, &brec, &rec_json, ttl, active_batch_ttl)?;
+        out.fact_text(FACT_PROVIDER, proto.as_str())?;
+        out.audit(plane::AUDIT_APPLIED, "batch.create", &brec.id)?;
+        respond_json(out, 200, &brec.to_wire())?;
+        s.batch_created = true;
+        s.phase = Phase::Done;
+        Ok(())
+    }
+
+    fn handle_poll_or_cancel_response(
+        &self,
+        cx: Ctx,
+        s: &mut Session,
+        out: &mut Out,
+        now: u64,
+        ttl: u64,
+        active_batch_ttl: u64,
+    ) -> Res {
+        let _ = self;
+        let Some(prev) = s.batch_rec.clone() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        if s.phase == Phase::CancelBatchUpstream
+            && is_empty_provider_cancel_ack(&prev.protocol, &s.upstream_body)
+        {
+            let mut updated = prev.clone();
+            if !updated.status.is_terminal() {
+                updated.status = BatchStatus::Cancelling;
+                updated.cancelling_at = updated.cancelling_at.or(Some(now));
+            }
+            if updated != prev {
+                let rec_json = encode_batch_record(&mut updated)?;
+                persist_batch_record(out, &updated, &rec_json, ttl, active_batch_ttl)?;
+            }
+            out.audit(plane::AUDIT_APPLIED, "batch.cancel", &updated.id)?;
+            respond_json(out, 200, &updated.to_wire())?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+        let tr = match translate_batch_response(
+            &prev.protocol,
+            &BatchResponseCtx {
+                busbar_batch_id: &prev.id,
+                input_file_id: &prev.input_file_id,
+                endpoint: &prev.endpoint,
+                model: prev.model.as_deref(),
+                completion_window: &prev.completion_window,
+                metadata: prev.metadata.as_ref(),
+                now_s: now,
+            },
+            &s.upstream_body,
+        ) {
+            Ok(tr) => tr,
+            Err(_) => {
+                fail_bad_gateway(
+                    out,
+                    s.is_recovery,
+                    "upstream returned malformed batch response",
+                )?;
+                s.phase = Phase::Done;
+                return Ok(());
+            }
+        };
+
+        let mut updated = batch_record_from_wire(
+            &tr.batch,
+            &tr.upstream_id,
+            &prev.upstream_name,
+            &prev.protocol,
+            prev.work_ref.clone().or_else(|| s.work_ref.clone()),
+            tr.results_path.or_else(|| prev.results_path.clone()),
+            prev.usage_settled,
+        );
+        apply_monotonic_prev(&prev, &mut updated);
+
+        let defer_anthropic_usage = should_defer_anthropic_usage(&updated);
+
+        if s.phase == Phase::RecoverUpstream && defer_anthropic_usage {
+            let rec_json = encode_batch_record(&mut updated)?;
+            register_new_result_files(out, Some(&prev), &updated, now, ttl)?;
+            persist_batch_record(out, &updated, &rec_json, ttl, active_batch_ttl)?;
+            let results_path = updated.results_path.clone().unwrap_or_default();
+            s.batch_rec = Some(updated);
+            s.upstream_status = 0;
+            s.upstream_body = Vec::new();
+            s.upstream_overflow = false;
+            s.upstream_output_gate_overflow = false;
+            s.upstream_truncated_err = false;
+            s.phase = Phase::RecoverAnthropicResults;
+            out.up_new(1, plane::CARRIER_DEFAULT, plane::OUTBOUND_DEFAULT)?;
+            out.method("GET")?;
+            out.path(&join_path(&s.target_base_path, &results_path))?;
+            out.pair("anthropic-version", s.target_anthropic_version.as_bytes())?;
+            out.up_end()?;
+            return Ok(());
+        }
+
+        let should_settle =
+            updated.status.is_terminal() && !updated.usage_settled && !defer_anthropic_usage;
+        let settle_wref = should_settle.then(|| updated.work_ref.clone()).flatten();
+        if settle_wref.is_some() {
+            updated.usage_settled = true;
+        }
+        let changed = updated != prev;
+
+        // Register ownership of output/error files only when newly populated so deleted
+        // files are never resurrected and `created_at` is never overwritten.
+        register_new_result_files(out, Some(&prev), &updated, now, ttl)?;
+
+        // Settle durable work usage ONCE when entering a terminal state.
+        if let Some(wref) = settle_wref.as_deref() {
+            emit_run_usage(
+                cx,
+                out,
+                &UsageSettlement {
+                    work_ref: wref,
+                    evidence_bytes: &s.upstream_body,
+                    usage: updated.usage.as_ref(),
+                    cache_write_tokens: 0,
+                    completed_requests: updated.request_counts.completed,
+                },
+            )?;
+        }
+
+        // Skip redundant `batch:<id>` overwrites when nothing changed. Note: cross-replica
+        // terminal CAS requires `LK_RETAIN`, which frozen 1.6.0 `COMMIT` (`RecPutRec`) forbids.
+        if changed {
+            let rec_json = encode_batch_record(&mut updated)?;
+            persist_batch_record(out, &updated, &rec_json, ttl, active_batch_ttl)?;
+        }
+
+        let action = match s.phase {
+            Phase::CancelBatchUpstream => "batch.cancel",
+            Phase::RecoverUpstream => "batch.recover",
+            _ => "batch.retrieve",
+        };
+        out.audit(plane::AUDIT_APPLIED, action, &updated.id)?;
+
+        if s.is_recovery {
+            out.finish()?;
+        } else {
+            respond_json(out, 200, &updated.to_wire())?;
+        }
+        s.phase = Phase::Done;
+        Ok(())
+    }
+
+    fn handle_recover_anthropic_results_response(
+        &self,
+        cx: Ctx,
+        s: &mut Session,
+        out: &mut Out,
+        ttl: u64,
+    ) -> Res {
+        let Some(mut updated) = s.batch_rec.clone() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        let raw_body = std::mem::take(&mut s.upstream_body);
+        let (usage, cache_write_tokens, succeeded_count) = match aggregate_anthropic_results_usage(
+            &raw_body,
+            self.settings.limits.max_requests_per_batch,
+        ) {
+            Ok(res) => res,
+            Err(_) => {
+                fail_bad_gateway(
+                    out,
+                    true,
+                    "upstream returned malformed Anthropic results JSONL",
+                )?;
+                s.phase = Phase::Done;
+                return Ok(());
+            }
+        };
+        if updated.request_counts.completed > 0 && succeeded_count == 0 {
+            fail_bad_gateway(
+                out,
+                true,
+                "Anthropic results JSONL contained no succeeded items",
+            )?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+        updated.usage = Some(usage);
+        let settle_wref = (!updated.usage_settled)
+            .then(|| updated.work_ref.clone())
+            .flatten();
+        if settle_wref.is_some() {
+            updated.usage_settled = true;
+        }
+        let rec_json = encode_batch_record(&mut updated)?;
+        if let Some(wref) = settle_wref.as_deref() {
+            emit_run_usage(
+                cx,
+                out,
+                &UsageSettlement {
+                    work_ref: wref,
+                    evidence_bytes: &raw_body,
+                    usage: updated.usage.as_ref(),
+                    cache_write_tokens,
+                    completed_requests: updated.request_counts.completed,
+                },
+            )?;
+        }
+        out.store(
+            plane::LK_CALLER | plane::LK_RETAIN,
+            ttl,
+            &batch_key(&updated.id),
+            &rec_json,
+        )?;
+        if updated.usage_settled {
+            if let Some(fid) = updated.output_file_id.as_deref() {
+                let settled_frec = make_result_file_record(
+                    &updated,
+                    ResultFileCtx {
+                        fid,
+                        is_err: false,
+                        now: cx.services().now_s(),
+                        ttl,
+                    },
+                );
+                commit_file_update_if_present(out, &settled_frec, ttl)?;
+            }
+        }
+        out.audit(plane::AUDIT_APPLIED, "batch.recover", &updated.id)?;
+        out.finish()?;
+        s.phase = Phase::Done;
+        Ok(())
+    }
+}
+
+fn handle_get_file(s: &mut Session, hits: &[(&[u8], &[u8])], now: u64, out: &mut Out) -> Res {
+    let Some(&(_, val)) = hits.first() else {
+        out.audit(
+            plane::AUDIT_REJECTED,
+            "file.retrieve.not_found",
+            &s.resource_id,
+        )?;
+        respond_openai_error(
+            out,
+            404,
+            "No such File object",
+            "invalid_request_error",
+            Some("file_id"),
+            Some("file_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    };
+    let rec: FileRecord = json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+    if rec.expires_at.is_some_and(|exp| exp <= now) {
+        out.audit(plane::AUDIT_REJECTED, "file.retrieve.not_found", &rec.id)?;
+        respond_openai_error(
+            out,
+            404,
+            "No such File object",
+            "invalid_request_error",
+            Some("file_id"),
+            Some("file_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    }
+    out.audit(plane::AUDIT_APPLIED, "file.retrieve", &rec.id)?;
+    respond_json(out, 200, &rec.to_wire())?;
+    s.phase = Phase::Done;
+    Ok(())
+}
+
+fn handle_delete_file_lookup(
+    s: &mut Session,
+    hits: &[(&[u8], &[u8])],
+    now: u64,
+    out: &mut Out,
+) -> Res {
+    let Some(&(_, val)) = hits.first() else {
+        out.audit(
+            plane::AUDIT_REJECTED,
+            "file.delete.not_found",
+            &s.resource_id,
+        )?;
+        respond_openai_error(
+            out,
+            404,
+            "No such File object",
+            "invalid_request_error",
+            Some("file_id"),
+            Some("file_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    };
+    let rec: FileRecord = json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+    if rec.expires_at.is_some_and(|exp| exp <= now) {
+        out.delete(plane::LK_CALLER, &file_key(&rec.id))?;
+        if rec.inline_only {
+            for idx in 0..rec.chunk_count {
+                out.delete(plane::LK_CALLER, &chunk_key(&rec.id, idx))?;
+            }
+        }
+        out.audit(plane::AUDIT_REJECTED, "file.delete.not_found", &rec.id)?;
+        respond_openai_error(
+            out,
+            404,
+            "No such File object",
+            "invalid_request_error",
+            Some("file_id"),
+            Some("file_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    }
+    if rec.inline_only || rec.local_delete_only {
+        out.delete(plane::LK_CALLER, &file_key(&rec.id))?;
+        if rec.inline_only {
+            for idx in 0..rec.chunk_count {
+                out.delete(plane::LK_CALLER, &chunk_key(&rec.id, idx))?;
+            }
+        }
+        out.audit(plane::AUDIT_APPLIED, "file.delete", &rec.id)?;
+        respond_json(
+            out,
+            200,
+            &DeleteFileResponse {
+                id: rec.id,
+                object: String::from("file"),
+                deleted: true,
+            },
+        )?;
+        s.phase = Phase::Done;
+    } else {
+        let up = rec.upstream_name.clone();
+        s.file_rec = Some(rec);
+        s.phase = Phase::DeleteFileUpstream;
+        out.forward(0)?;
+        out.fact_text(plane::W_UPSTREAM, &up)?;
+    }
+    Ok(())
+}
+
+fn handle_file_content_lookup(
+    s: &mut Session,
+    hits: &[(&[u8], &[u8])],
+    now: u64,
+    out: &mut Out,
+) -> Res {
+    let Some(&(_, val)) = hits.first() else {
+        out.audit(
+            plane::AUDIT_REJECTED,
+            "file.content.not_found",
+            &s.resource_id,
+        )?;
+        respond_openai_error(
+            out,
+            404,
+            "No such File object",
+            "invalid_request_error",
+            Some("file_id"),
+            Some("file_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    };
+    let rec: FileRecord = json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+    if rec.expires_at.is_some_and(|exp| exp <= now) {
+        out.audit(plane::AUDIT_REJECTED, "file.content.not_found", &rec.id)?;
+        respond_openai_error(
+            out,
+            404,
+            "No such File object",
+            "invalid_request_error",
+            Some("file_id"),
+            Some("file_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    }
+    if rec.inline_only {
+        if rec.chunk_count == 0 {
+            respond_file_content(out, &rec.id, s.want_output_gate, b"")?;
+            s.phase = Phase::Done;
+        } else {
+            let chunks = rec.chunk_count;
+            let fid = rec.id.clone();
+            s.file_rec = Some(rec);
+            s.phase = Phase::FileContentLookupChunks;
+            out.lookup(
+                plane::LK_CALLER | plane::LK_PREFIX,
+                chunks,
+                &chunk_prefix(&fid),
+            )?;
+        }
+    } else if should_check_anthropic_batch(&rec) {
+        let Some(bid) = rec.batch_id.clone() else {
+            return Err(Fail::failed(failed::F_INTERNAL));
+        };
+        s.file_rec = Some(rec);
+        s.phase = Phase::FileContentLookupBatch;
+        out.lookup(plane::LK_CALLER, 1, &batch_key(&bid))?;
+    } else {
+        let up = rec.upstream_name.clone();
+        s.file_rec = Some(rec);
+        s.phase = Phase::FileContentUpstream;
+        out.forward(0)?;
+        out.fact_text(plane::W_UPSTREAM, &up)?;
+    }
+    Ok(())
+}
+
+fn handle_file_content_lookup_batch(
+    s: &mut Session,
+    hits: &[(&[u8], &[u8])],
+    out: &mut Out,
+) -> Res {
+    let Some(frec) = s.file_rec.as_mut() else {
+        return Err(Fail::failed(failed::F_INTERNAL));
+    };
+    if let Some(&(_, val)) = hits.first() {
+        if let Ok(brec) = json::parse::<BatchRecord>(val) {
+            if brec.usage_settled {
+                frec.usage_settled = true;
+                s.sync_file_settled = true;
+            } else {
+                s.batch_rec = Some(brec);
+            }
+        }
+    }
+    let up = frec.upstream_name.clone();
+    s.phase = Phase::FileContentUpstream;
+    out.forward(0)?;
+    out.fact_text(plane::W_UPSTREAM, &up)?;
+    Ok(())
+}
+
+fn handle_file_content_lookup_chunks(
+    s: &mut Session,
+    hits: &[(&[u8], &[u8])],
+    out: &mut Out,
+) -> Res {
+    let Some(frec) = s.file_rec.as_ref() else {
+        return Err(Fail::failed(failed::F_INTERNAL));
+    };
+    let assembled = match assemble_staged_chunks(hits, &frec.id, frec.chunk_count, frec.bytes) {
+        Ok(buf) => buf,
+        Err(_) => {
+            out.audit(plane::AUDIT_REJECTED, "file.content.not_found", &frec.id)?;
+            respond_openai_error(
+                out,
+                404,
+                "staged file chunks are incomplete or expired",
+                "invalid_request_error",
+                Some("file_id"),
+                Some("file_not_found"),
+            )?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+    };
+    respond_file_content(out, &frec.id, s.want_output_gate, &assembled)?;
+    s.phase = Phase::Done;
+    Ok(())
+}
+
+fn handle_list_batches(s: &mut Session, hits: &[(&[u8], &[u8])], out: &mut Out) -> Res {
+    let after = parse_query_param(&s.query, "after");
+    let limit = parse_query_param(&s.query, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20)
+        .clamp(1, 100);
+
+    let mut batches: Vec<BatchRecord> = Vec::new();
+    for &(_, val) in hits {
+        if let Ok(rec) = json::parse::<BatchRecord>(val) {
+            batches.push(rec);
+        }
+    }
+    batches.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let start = match after.as_deref() {
+        None => 0,
+        Some(aid) => match batches.iter().position(|b| b.id == aid) {
+            Some(i) => i + 1,
+            None => batches.len(),
+        },
+    };
+    let slice = batches.get(start..).unwrap_or(&[]);
+    let has_more = slice.len() > limit;
+    let page: Vec<_> = slice.iter().take(limit).map(BatchRecord::to_wire).collect();
+    let resp = ListBatchesResponse {
+        object: String::from("list"),
+        first_id: page.first().map(|b| b.id.clone()),
+        last_id: page.last().map(|b| b.id.clone()),
+        data: page,
+        has_more,
+    };
+    out.audit(plane::AUDIT_APPLIED, "batch.list", "caller_scope")?;
+    respond_json(out, 200, &resp)?;
+    s.phase = Phase::Done;
+    Ok(())
+}
+
+fn handle_get_batch_lookup(s: &mut Session, hits: &[(&[u8], &[u8])], out: &mut Out) -> Res {
+    let Some(&(_, val)) = hits.first() else {
+        out.audit(
+            plane::AUDIT_REJECTED,
+            "batch.retrieve.not_found",
+            &s.resource_id,
+        )?;
+        respond_openai_error(
+            out,
+            404,
+            "No batch found with that ID",
+            "invalid_request_error",
+            Some("batch_id"),
+            Some("batch_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    };
+    let brec: BatchRecord = json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+    if brec.status.is_terminal() && brec.usage_settled {
+        out.audit(plane::AUDIT_APPLIED, "batch.retrieve", &brec.id)?;
+        respond_json(out, 200, &brec.to_wire())?;
+        s.phase = Phase::Done;
+        return Ok(());
+    }
+    let up = brec.upstream_name.clone();
+    s.batch_rec = Some(brec);
+    s.phase = Phase::GetBatchUpstream;
+    out.forward(0)?;
+    out.fact_text(plane::W_UPSTREAM, &up)?;
+    Ok(())
+}
+
+fn handle_cancel_batch_lookup(s: &mut Session, hits: &[(&[u8], &[u8])], out: &mut Out) -> Res {
+    let Some(&(_, val)) = hits.first() else {
+        out.audit(
+            plane::AUDIT_REJECTED,
+            "batch.cancel.not_found",
+            &s.resource_id,
+        )?;
+        respond_openai_error(
+            out,
+            404,
+            "No batch found with that ID",
+            "invalid_request_error",
+            Some("batch_id"),
+            Some("batch_not_found"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    };
+    let brec: BatchRecord = json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+    if brec.status.is_terminal() {
+        respond_openai_error(
+            out,
+            409,
+            "Cannot cancel a batch that has already reached a terminal state",
+            "invalid_request_error",
+            Some("batch_id"),
+            Some("batch_already_terminal"),
+        )?;
+        s.phase = Phase::Done;
+        return Ok(());
+    }
+    let up = brec.upstream_name.clone();
+    s.batch_rec = Some(brec);
+    s.phase = Phase::CancelBatchUpstream;
+    out.forward(0)?;
+    out.fact_text(plane::W_UPSTREAM, &up)?;
+    Ok(())
+}
+
+fn handle_recover_lookup(s: &mut Session, hits: &[(&[u8], &[u8])], out: &mut Out) -> Res {
+    let Some(&(_, val)) = hits.first() else {
+        out.finish()?;
+        s.phase = Phase::Done;
+        return Ok(());
+    };
+    let brec: BatchRecord = json::parse(val).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+    if brec.usage_settled {
+        out.finish()?;
+        s.phase = Phase::Done;
+        return Ok(());
+    }
+    let up = brec.upstream_name.clone();
+    s.batch_rec = Some(brec);
+    s.phase = Phase::RecoverUpstream;
+    out.forward(0)?;
+    out.fact_text(plane::W_UPSTREAM, &up)?;
+    Ok(())
+}
+
+fn handle_delete_file_response(s: &mut Session, out: &mut Out) -> Res {
+    let fid = s.resource_id.clone();
+    if s.target_protocol == Some(Protocol::OpenAi) && !s.upstream_body.is_empty() {
+        let parsed: DeleteFileResponse = match json::parse(&s.upstream_body) {
+            Ok(p) => p,
+            Err(_) => {
+                fail_bad_gateway(
+                    out,
+                    s.is_recovery,
+                    "upstream returned malformed delete file response",
+                )?;
+                s.phase = Phase::Done;
+                return Ok(());
+            }
+        };
+        if !parsed.deleted {
+            out.audit(plane::AUDIT_REJECTED, "file.delete", &fid)?;
+            respond_json(out, 200, &parsed)?;
+            s.phase = Phase::Done;
+            return Ok(());
+        }
+    }
+    out.delete(plane::LK_CALLER, &file_key(&fid))?;
+    out.audit(plane::AUDIT_APPLIED, "file.delete", &fid)?;
+    respond_json(
+        out,
+        200,
+        &DeleteFileResponse {
+            id: fid,
+            object: String::from("file"),
+            deleted: true,
+        },
+    )?;
+    s.phase = Phase::Done;
+    Ok(())
 }
 
 struct UsageSettlement<'a> {
@@ -2726,40 +3103,112 @@ struct ResultFileCtx<'a> {
     ttl: u64,
 }
 
+fn should_defer_anthropic_usage(brec: &BatchRecord) -> bool {
+    Protocol::parse(&brec.protocol) == Some(Protocol::Anthropic)
+        && brec.status.is_terminal()
+        && !brec.usage_settled
+        && brec.request_counts.completed > 0
+        && brec.usage.is_none()
+        && brec.results_path.is_some()
+}
+
+fn should_check_anthropic_batch(rec: &FileRecord) -> bool {
+    Protocol::parse(&rec.protocol) == Some(Protocol::Anthropic)
+        && rec.purpose == "batch_output"
+        && !rec.is_error_projection
+        && !rec.usage_settled
+        && rec.work_ref.is_some()
+        && rec.batch_id.is_some()
+}
+
 fn is_empty_provider_cancel_ack(protocol: &str, raw_body: &[u8]) -> bool {
-    let required_key = match protocol {
-        "gemini" => "name",
-        "bedrock" => "jobArn",
-        _ => return false,
-    };
+    if !matches!(
+        Protocol::parse(protocol),
+        Some(Protocol::Gemini | Protocol::Bedrock)
+    ) {
+        return false;
+    }
     let trimmed = raw_body.trim_ascii();
     if trimmed.is_empty() {
         return true;
     }
     matches!(
         json::parse::<json::Value>(trimmed),
-        Ok(json::Value::Object(map)) if !map.contains_key(required_key)
+        Ok(json::Value::Object(map)) if map.is_empty()
     )
 }
 
+const fn phase_rank(s: BatchStatus) -> u8 {
+    match s {
+        BatchStatus::Validating => 0,
+        BatchStatus::InProgress => 1,
+        BatchStatus::Finalizing => 2,
+        BatchStatus::Cancelling => 3,
+        BatchStatus::Completed
+        | BatchStatus::Failed
+        | BatchStatus::Expired
+        | BatchStatus::Cancelled => 4,
+    }
+}
+
 fn apply_monotonic_prev(prev: &BatchRecord, updated: &mut BatchRecord) {
+    updated.in_progress_at = prev.in_progress_at.or(updated.in_progress_at);
+    updated.finalizing_at = prev.finalizing_at.or(updated.finalizing_at);
+    updated.cancelling_at = prev.cancelling_at.or(updated.cancelling_at);
+
+    if updated.request_counts.completed < prev.request_counts.completed {
+        updated.request_counts.completed = prev.request_counts.completed;
+    }
+    if updated.request_counts.failed < prev.request_counts.failed {
+        updated.request_counts.failed = prev.request_counts.failed;
+    }
+    let floor_total = updated
+        .request_counts
+        .completed
+        .saturating_add(updated.request_counts.failed);
+    updated.request_counts.total = updated
+        .request_counts
+        .total
+        .max(prev.request_counts.total)
+        .max(floor_total);
+
     if prev.status.is_terminal() {
         updated.status = prev.status;
-        updated.completed_at = prev.completed_at.or(updated.completed_at);
-        updated.failed_at = prev.failed_at.or(updated.failed_at);
-        updated.expired_at = prev.expired_at.or(updated.expired_at);
-        updated.cancelled_at = prev.cancelled_at.or(updated.cancelled_at);
-        updated.cancelling_at = prev.cancelling_at.or(updated.cancelling_at);
-        if updated.request_counts.completed < prev.request_counts.completed {
-            updated.request_counts.completed = prev.request_counts.completed;
+        match prev.status {
+            BatchStatus::Completed => {
+                updated.completed_at = prev.completed_at.or(updated.completed_at);
+                updated.failed_at = None;
+                updated.expired_at = None;
+                updated.cancelled_at = None;
+            }
+            BatchStatus::Failed => {
+                updated.completed_at = None;
+                updated.failed_at = prev.failed_at.or(updated.failed_at);
+                updated.expired_at = None;
+                updated.cancelled_at = None;
+            }
+            BatchStatus::Expired => {
+                updated.completed_at = None;
+                updated.failed_at = None;
+                updated.expired_at = prev.expired_at.or(updated.expired_at);
+                updated.cancelled_at = None;
+            }
+            BatchStatus::Cancelled => {
+                updated.completed_at = None;
+                updated.failed_at = None;
+                updated.expired_at = None;
+                updated.cancelled_at = prev.cancelled_at.or(updated.cancelled_at);
+            }
+            BatchStatus::Validating
+            | BatchStatus::InProgress
+            | BatchStatus::Finalizing
+            | BatchStatus::Cancelling => {}
         }
-        if updated.request_counts.failed < prev.request_counts.failed {
-            updated.request_counts.failed = prev.request_counts.failed;
-        }
+    } else if !updated.status.is_terminal() && phase_rank(updated.status) < phase_rank(prev.status)
+    {
+        updated.status = prev.status;
     }
-    if updated.request_counts.total == 0 && prev.request_counts.total > 0 {
-        updated.request_counts.total = prev.request_counts.total;
-    }
+
     updated.output_file_id = updated
         .output_file_id
         .take()
@@ -2772,6 +3221,35 @@ fn apply_monotonic_prev(prev: &BatchRecord, updated: &mut BatchRecord) {
     if prev.usage_settled {
         updated.usage_settled = true;
     }
+}
+
+fn persist_batch_record(
+    out: &mut Out,
+    brec: &BatchRecord,
+    rec_json: &[u8],
+    ttl: u64,
+    active_batch_ttl: u64,
+) -> Res {
+    let (flags, store_ttl) = if brec.status.is_terminal() {
+        (plane::LK_CALLER | plane::LK_RETAIN, ttl)
+    } else {
+        (plane::LK_CALLER, active_batch_ttl)
+    };
+    out.store(flags, store_ttl, &batch_key(&brec.id), rec_json)?;
+    Ok(())
+}
+
+fn commit_file_update_if_present(out: &mut Out, frec: &FileRecord, ttl: u64) -> Res {
+    let fjson = match json::to_vec(frec) {
+        Ok(bytes) if bytes.len() <= INLINE_CHUNK_BYTES => bytes,
+        _ => return Ok(()),
+    };
+    let key = file_key(&frec.id);
+    let mut ops = Staged::new();
+    ops.rec_pred(REC_CALLER | PRED_PRESENT, &key, b"")?;
+    ops.rec_put(REC_CALLER, ttl, &key, &fjson)?;
+    out.commit(CHECK_FILE_UPDATE, &ops)?;
+    Ok(())
 }
 
 fn encode_batch_record(brec: &mut BatchRecord) -> Result<Vec<u8>, Fail> {
@@ -2787,6 +3265,26 @@ fn encode_batch_record(brec: &mut BatchRecord) -> Result<Vec<u8>, Fail> {
     Ok(bytes)
 }
 
+fn respond_output_gate_limit(out: &mut Out, file_id: &str) -> Res {
+    out.audit(
+        plane::AUDIT_REJECTED,
+        "file.content.output_gate_limit",
+        file_id,
+    )?;
+    let err_bytes = error_body(
+        "output file exceeds maximum size permitted for output gating",
+        "invalid_request_error",
+        Some("file_id"),
+        Some("output_too_large_for_output_gate"),
+    );
+    out.respond(413, 0)?;
+    out.pair("content-type", CONTENT_TYPE_JSON)?;
+    out.output(&err_bytes)?;
+    out.body(&err_bytes)?;
+    out.end()?;
+    Ok(())
+}
+
 fn respond_file_content(
     out: &mut Out,
     file_id: &str,
@@ -2794,23 +3292,7 @@ fn respond_file_content(
     body_bytes: &[u8],
 ) -> Res {
     if want_output_gate && body_bytes.len() > MAX_PROJECTION_BYTES {
-        out.audit(
-            plane::AUDIT_REJECTED,
-            "file.content.output_gate_limit",
-            file_id,
-        )?;
-        let err_bytes = error_body(
-            "output file exceeds maximum size permitted for output gating",
-            "invalid_request_error",
-            Some("file_id"),
-            Some("output_too_large_for_output_gate"),
-        );
-        out.respond(413, 0)?;
-        out.pair("content-type", CONTENT_TYPE_JSON)?;
-        out.output(&err_bytes)?;
-        out.body(&err_bytes)?;
-        out.end()?;
-        return Ok(());
+        return respond_output_gate_limit(out, file_id);
     }
     out.audit(plane::AUDIT_APPLIED, "file.content", file_id)?;
     out.respond(200, 0)?;
@@ -2824,51 +3306,51 @@ fn respond_file_content(
 }
 
 fn fail_bad_gateway(out: &mut Out, is_recovery: bool, reason: &str) -> Res {
+    fail_bad_gateway_code(out, is_recovery, reason, "upstream_bad_gateway")
+}
+
+fn fail_bad_gateway_code(out: &mut Out, is_recovery: bool, reason: &str, code: &str) -> Res {
     out.attempt(plane::ATT_RELAY, plane::FC_SERVER, 0, reason)?;
     if is_recovery {
         out.finish()?;
     } else {
-        respond_openai_error(
-            out,
-            502,
-            reason,
-            "server_error",
-            None,
-            Some("upstream_bad_gateway"),
-        )?;
+        respond_openai_error(out, 502, reason, "server_error", None, Some(code))?;
     }
     Ok(())
 }
 
 fn assemble_staged_chunks(
-    staged_chunks: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    hits: &[(&[u8], &[u8])],
     file_id: &str,
     expected_chunks: u32,
     expected_bytes: u64,
 ) -> Result<Vec<u8>, Fail> {
-    if staged_chunks.len() != expected_chunks as usize {
+    if hits.len() != expected_chunks as usize {
         return Err(Fail::failed(failed::F_INTERNAL));
+    }
+    let mut by_key: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+    for &(k, v) in hits {
+        by_key.insert(k, v);
     }
     let cap = usize::try_from(expected_bytes).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
     let mut assembled = Vec::with_capacity(cap);
     for idx in 0..expected_chunks {
         let key = chunk_key(file_id, idx);
-        let Some(chunk) = staged_chunks.get(&key) else {
+        let Some(&chunk) = by_key.get(key.as_slice()) else {
             return Err(Fail::failed(failed::F_INTERNAL));
         };
         assembled.extend_from_slice(chunk);
     }
-    staged_chunks.clear();
     if assembled.len() as u64 != expected_bytes {
         return Err(Fail::failed(failed::F_INTERNAL));
     }
     Ok(assembled)
 }
 
-fn register_batch_result_file(out: &mut Out, brec: &BatchRecord, ctx: ResultFileCtx<'_>) -> Res {
-    let out_frec = FileRecord {
+fn make_result_file_record(brec: &BatchRecord, ctx: ResultFileCtx<'_>) -> FileRecord {
+    FileRecord {
         id: ctx.fid.to_owned(),
-        upstream_id: if brec.protocol == "openai" {
+        upstream_id: if Protocol::parse(&brec.protocol) == Some(Protocol::OpenAi) {
             ctx.fid.to_owned()
         } else {
             brec.upstream_id.clone()
@@ -2896,20 +3378,58 @@ fn register_batch_result_file(out: &mut Out, brec: &BatchRecord, ctx: ResultFile
         estimated_output_tokens: 0,
         chunk_count: 0,
         inline_only: false,
-        local_delete_only: brec.protocol != "openai",
+        local_delete_only: Protocol::parse(&brec.protocol) != Some(Protocol::OpenAi),
         pii_findings: 0,
         results_path: brec.results_path.clone(),
         is_error_projection: ctx.is_err,
+        batch_id: Some(brec.id.clone()),
         work_ref: brec.work_ref.clone(),
         usage_settled: brec.usage_settled,
-    };
-    let bytes = json::to_vec(&out_frec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
-    out.store(plane::LK_CALLER, ctx.ttl, &file_key(ctx.fid), &bytes)?;
+    }
+}
+
+fn register_new_result_files(
+    out: &mut Out,
+    prev: Option<&BatchRecord>,
+    updated: &BatchRecord,
+    now: u64,
+    ttl: u64,
+) -> Res {
+    if prev.is_none_or(|p| p.output_file_id != updated.output_file_id) {
+        if let Some(fid) = updated.output_file_id.as_deref() {
+            let frec = make_result_file_record(
+                updated,
+                ResultFileCtx {
+                    fid,
+                    is_err: false,
+                    now,
+                    ttl,
+                },
+            );
+            let bytes = json::to_vec(&frec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+            out.store(plane::LK_CALLER, ttl, &file_key(fid), &bytes)?;
+        }
+    }
+    if prev.is_none_or(|p| p.error_file_id != updated.error_file_id) {
+        if let Some(fid) = updated.error_file_id.as_deref() {
+            let frec = make_result_file_record(
+                updated,
+                ResultFileCtx {
+                    fid,
+                    is_err: true,
+                    now,
+                    ttl,
+                },
+            );
+            let bytes = json::to_vec(&frec).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+            out.store(plane::LK_CALLER, ttl, &file_key(fid), &bytes)?;
+        }
+    }
     Ok(())
 }
 
-fn normalize_upstream_error(protocol: &str, _status: u32, raw_body: &[u8]) -> Vec<u8> {
-    if protocol == "openai" {
+fn normalize_upstream_error(protocol: Option<Protocol>, raw_body: &[u8]) -> Vec<u8> {
+    if protocol == Some(Protocol::OpenAi) {
         if let Ok(parsed) = json::parse::<ErrorResponse>(raw_body) {
             if !parsed.error.error_type.is_empty() && !parsed.error.message.is_empty() {
                 if let Ok(bytes) = json::to_vec(&parsed) {

@@ -18,11 +18,11 @@ pub const PROVIDER_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "anthropic_version": { "type": "string", "minLength": 1, "maxLength": 64 },
-    "gemini_api_version": { "type": "string", "minLength": 1, "maxLength": 32 },
-    "s3_input_prefix": { "type": "string", "minLength": 5, "maxLength": 512 },
-    "s3_output_prefix": { "type": "string", "minLength": 5, "maxLength": 512 },
-    "bedrock_role_arn": { "type": "string", "minLength": 10, "maxLength": 512 },
+    "anthropic_version": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
+    "gemini_api_version": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$" },
+    "s3_input_prefix": { "type": "string", "minLength": 5, "maxLength": 512, "pattern": "^s3://[^\\u0000-\\u0020\\u007f]+$" },
+    "s3_output_prefix": { "type": "string", "minLength": 5, "maxLength": 512, "pattern": "^s3://[^\\u0000-\\u0020\\u007f]+$" },
+    "bedrock_role_arn": { "type": "string", "minLength": 10, "maxLength": 512, "pattern": "^arn:[^\\u0000-\\u0020\\u007f]+$" },
     "batch_discount_percent": { "type": "integer", "minimum": 0, "maximum": 100 }
   }
 }"#;
@@ -30,9 +30,9 @@ pub const PROVIDER_SCHEMA: &str = r#"{
 /// Default maximum batch input file size (32 MiB, matching Busbar 1.6.0 `request_body_max_bytes`).
 const DEFAULT_MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// OpenAI Batch API documented hard ceiling for batch JSONL files (200 MiB).
-const OPENAI_MAX_FILE_BYTES: usize = 200 * 1024 * 1024;
+pub(crate) const OPENAI_MAX_FILE_BYTES: usize = 200 * 1024 * 1024;
 /// OpenAI Batch API maximum requests per single batch file.
-const DEFAULT_MAX_REQUESTS_PER_BATCH: usize = 50_000;
+pub(crate) const DEFAULT_MAX_REQUESTS_PER_BATCH: usize = 50_000;
 /// Maximum number of 56 KiB staging chunks stored in core `LK_CALLER` records for inline-batch providers.
 const DEFAULT_MAX_INLINE_STAGE_CHUNKS: usize = 32;
 /// Maximum record TTL enforced by core (30 days in seconds).
@@ -143,68 +143,114 @@ impl ProviderOptions {
                 "batch provider options must be a JSON object",
             ));
         };
-        if map.values().any(json::Value::is_null) {
-            return Err(Fail::refused_because(
-                refused::R_CONFIG,
-                "batch provider options must not contain null values",
-            ));
-        }
-        let opts: Self = json::parse_str(trimmed).map_err(|_| {
-            Fail::refused_because(refused::R_CONFIG, "invalid batch provider options")
-        })?;
-        if let Some(ver) = opts.anthropic_version.as_deref() {
-            if !(1..=64).contains(&ver.len()) || ver.bytes().any(|b| b.is_ascii_control()) {
+        let mut opts = Self::default();
+        for (key, value) in map {
+            if value.is_null() {
                 return Err(Fail::refused_because(
                     refused::R_CONFIG,
-                    "invalid provider option `anthropic_version`",
+                    "batch provider options must not contain null values",
                 ));
             }
-        }
-        if let Some(ver) = opts.gemini_api_version.as_deref() {
-            if !(1..=32).contains(&ver.len()) || !is_safe_path_id(ver) {
-                return Err(Fail::refused_because(
-                    refused::R_CONFIG,
-                    "invalid provider option `gemini_api_version`",
-                ));
-            }
-        }
-        for (name, opt) in [
-            ("s3_input_prefix", opts.s3_input_prefix.as_deref()),
-            ("s3_output_prefix", opts.s3_output_prefix.as_deref()),
-        ] {
-            if let Some(prefix) = opt {
-                if !(5..=512).contains(&prefix.len())
-                    || !prefix.starts_with("s3://")
-                    || prefix
-                        .bytes()
-                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-                {
+            match key.as_str() {
+                "anthropic_version" => {
+                    let ver = value.as_str().ok_or_else(|| {
+                        Fail::refused_because(
+                            refused::R_CONFIG,
+                            "invalid provider option `anthropic_version`",
+                        )
+                    })?;
+                    if !(1..=64).contains(&ver.len()) || ver.bytes().any(|b| b.is_ascii_control()) {
+                        return Err(Fail::refused_because(
+                            refused::R_CONFIG,
+                            "invalid provider option `anthropic_version`",
+                        ));
+                    }
+                    opts.anthropic_version = Some(ver.to_owned());
+                }
+                "gemini_api_version" => {
+                    let ver = value.as_str().ok_or_else(|| {
+                        Fail::refused_because(
+                            refused::R_CONFIG,
+                            "invalid provider option `gemini_api_version`",
+                        )
+                    })?;
+                    if !(1..=32).contains(&ver.len()) || !is_safe_path_id(ver) || ver.contains(':')
+                    {
+                        return Err(Fail::refused_because(
+                            refused::R_CONFIG,
+                            "invalid provider option `gemini_api_version`",
+                        ));
+                    }
+                    opts.gemini_api_version = Some(ver.to_owned());
+                }
+                "s3_input_prefix" | "s3_output_prefix" => {
+                    let prefix = value.as_str().ok_or_else(|| {
+                        Fail::refused_because(
+                            refused::R_CONFIG,
+                            format!("invalid provider option `{key}`"),
+                        )
+                    })?;
+                    if !(5..=512).contains(&prefix.len())
+                        || !prefix.starts_with("s3://")
+                        || prefix
+                            .bytes()
+                            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    {
+                        return Err(Fail::refused_because(
+                            refused::R_CONFIG,
+                            format!("invalid provider option `{key}`"),
+                        ));
+                    }
+                    if key == "s3_input_prefix" {
+                        opts.s3_input_prefix = Some(prefix.to_owned());
+                    } else {
+                        opts.s3_output_prefix = Some(prefix.to_owned());
+                    }
+                }
+                "bedrock_role_arn" => {
+                    let arn = value.as_str().ok_or_else(|| {
+                        Fail::refused_because(
+                            refused::R_CONFIG,
+                            "invalid provider option `bedrock_role_arn`",
+                        )
+                    })?;
+                    if !(10..=512).contains(&arn.len())
+                        || !arn.starts_with("arn:")
+                        || arn
+                            .bytes()
+                            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    {
+                        return Err(Fail::refused_because(
+                            refused::R_CONFIG,
+                            "invalid provider option `bedrock_role_arn`",
+                        ));
+                    }
+                    opts.bedrock_role_arn = Some(arn.to_owned());
+                }
+                "batch_discount_percent" => {
+                    let pct = value
+                        .as_u64()
+                        .and_then(|n| u8::try_from(n).ok())
+                        .ok_or_else(|| {
+                            Fail::refused_because(
+                                refused::R_CONFIG,
+                                "provider option `batch_discount_percent` must be between 0 and 100",
+                            )
+                        })?;
+                    if pct > 100 {
+                        return Err(Fail::refused_because(
+                            refused::R_CONFIG,
+                            "provider option `batch_discount_percent` must be between 0 and 100",
+                        ));
+                    }
+                    opts.batch_discount_percent = Some(pct);
+                }
+                _ => {
                     return Err(Fail::refused_because(
                         refused::R_CONFIG,
-                        format!("invalid provider option `{name}`"),
+                        "invalid batch provider options",
                     ));
                 }
-            }
-        }
-        if let Some(arn) = opts.bedrock_role_arn.as_deref() {
-            if !(10..=512).contains(&arn.len())
-                || !arn.starts_with("arn:")
-                || arn
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-            {
-                return Err(Fail::refused_because(
-                    refused::R_CONFIG,
-                    "invalid provider option `bedrock_role_arn`",
-                ));
-            }
-        }
-        if let Some(pct) = opts.batch_discount_percent {
-            if pct > 100 {
-                return Err(Fail::refused_because(
-                    refused::R_CONFIG,
-                    "provider option `batch_discount_percent` must be between 0 and 100",
-                ));
             }
         }
         Ok(opts)

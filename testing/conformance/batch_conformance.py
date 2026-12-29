@@ -209,6 +209,8 @@ def validate_schema(
                 errors.extend(
                     validate_schema(v, schema["additionalProperties"], defs, f"{path}.{k}")
                 )
+            elif schema.get("additionalProperties") is False:
+                errors.append(f"{path}: unexpected property {k!r}")
 
     return errors
 
@@ -663,15 +665,20 @@ def run_http_contract_leg(
                     api_key="vk-test-contract",
                 )
                 listed = client.files.list()
-                assert len(listed.data) == 1 and listed.data[0].id == "file-batch-001"
+                if len(listed.data) != 1 or listed.data[0].id != "file-batch-001":
+                    raise RuntimeError(f"unexpected files.list result: {listed.data!r}")
                 got_file = client.files.retrieve("file-batch-001")
-                assert got_file.purpose == "batch"
+                if got_file.purpose != "batch":
+                    raise RuntimeError(f"unexpected files.retrieve purpose: {got_file.purpose!r}")
                 got_batch = client.batches.retrieve("batch_001")
-                assert got_batch.status == "completed"
+                if got_batch.status != "completed":
+                    raise RuntimeError(f"unexpected batches.retrieve status: {got_batch.status!r}")
                 cancelled = client.batches.cancel("batch_001")
-                assert cancelled.status == "cancelling"
+                if cancelled.status != "cancelling":
+                    raise RuntimeError(f"unexpected batches.cancel status: {cancelled.status!r}")
                 deleted = client.files.delete("file-batch-001")
-                assert deleted.deleted is True
+                if deleted.deleted is not True:
+                    raise RuntimeError(f"unexpected files.delete flag: {deleted.deleted!r}")
                 passed += 1
                 sdk_note = "sdk=pass"
                 print("PASS: official openai Python SDK client.files & client.batches contract leg")
@@ -728,6 +735,7 @@ def write_outputs(
         "total": total,
         "failed": failed,
         "skipped": skipped,
+        "skip_reasons": {"openai_sdk_not_installed": skipped} if skipped > 0 else {},
         "controls": {
             "origin": "ours",
             "control": control_status,
@@ -870,7 +878,7 @@ def main() -> int:
         + ("\n" if failures else ""),
         encoding="utf-8",
     )
-    if total > 0 and passed == total and not failures:
+    if total > 0 and passed > 0 and passed == total and not failures:
         reason = (
             f"all three legs passed ({passed}/{total} HTTP contract [{sdk_note}], "
             f"{len(fixtures)}/{len(fixtures)} positive control, "

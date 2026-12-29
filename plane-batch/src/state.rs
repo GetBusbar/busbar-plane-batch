@@ -102,12 +102,15 @@ pub struct FileRecord {
     /// Number of PII pattern findings detected during upload screening.
     #[serde(default)]
     pub pii_findings: u32,
-    /// Optional upstream results download path/URL (for Anthropic `results_url` output files).
+    /// Optional upstream results path/resource (Anthropic `results_url` path or Gemini `files/...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results_path: Option<String>,
     /// True if this file represents an error JSONL projection derived from a provider results stream.
     #[serde(default)]
     pub is_error_projection: bool,
+    /// Owning Busbar batch ID (populated on `batch_output` files to sync deferred settlement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     /// Durable work reference copied from the owning batch for deferred token settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_ref: Option<String>,

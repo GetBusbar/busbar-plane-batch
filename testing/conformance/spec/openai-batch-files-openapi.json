@@ -83,6 +83,14 @@
           "type": ["object", "null"],
           "maxProperties": 16,
           "additionalProperties": { "type": "string" }
+        },
+        "output_expires_after": {
+          "type": ["object", "null"],
+          "required": ["anchor", "seconds"],
+          "properties": {
+            "anchor": { "type": "string", "const": "created_at" },
+            "seconds": { "type": "integer", "minimum": 3600, "maximum": 2592000 }
+          }
         }
       }
     },

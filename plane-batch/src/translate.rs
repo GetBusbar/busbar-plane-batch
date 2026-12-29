@@ -10,17 +10,91 @@
 use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::json::{self, Value};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{ProviderOptions, DEFAULT_COMPLETION_WINDOW_SECS};
+use crate::settings::{
+    ProviderOptions, DEFAULT_COMPLETION_WINDOW_SECS, DEFAULT_MAX_REQUESTS_PER_BATCH,
+    OPENAI_MAX_FILE_BYTES,
+};
 use crate::wire::{
-    extract_message_text, parse_rfc3339_to_unix, Batch, BatchError, BatchErrors,
-    BatchFileExpirationAfter, BatchInputLine, BatchOutputError, BatchRequestCounts, BatchStatus,
-    BatchUsage, InputTokensDetails, OutputTokensDetails,
+    extract_message_text, parse_rfc3339_to_unix, read_max_output_tokens, Batch, BatchError,
+    BatchErrors, BatchFileExpirationAfter, BatchInputLine, BatchOutputError, BatchRequestCounts,
+    BatchStatus, BatchUsage, InputTokensDetails, OutputTokensDetails, DEFAULT_MAX_OUTPUT_TOKENS,
 };
 
 /// Supported upstream provider protocol words declared via `D_PROVIDER_PROTOCOL`.
 pub const PROTOCOLS: &[&str] = &["openai", "anthropic", "gemini", "bedrock"];
+
+/// Closed internal enum over the four supported upstream batch protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Bedrock,
+}
+
+impl Protocol {
+    pub(crate) fn parse(word: &str) -> Option<Self> {
+        match word {
+            "openai" => Some(Self::OpenAi),
+            "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
+            "bedrock" => Some(Self::Bedrock),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Bedrock => "bedrock",
+        }
+    }
+}
+
+/// Limits applied while translating upstream batch result JSONL streams.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResultsLimits {
+    pub(crate) max_output_bytes: usize,
+    pub(crate) max_lines: usize,
+}
+
+/// Typed error returned by bounded provider results translators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResultsError {
+    Malformed(String),
+    OutputLimitExceeded,
+}
+
+impl ResultsError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Malformed(msg) => msg,
+            Self::OutputLimitExceeded => {
+                String::from("translated batch results exceed configured output size limit")
+            }
+        }
+    }
+}
+
+/// Typed error returned by bounded OpenAI-to-Gemini JSONL translation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GeminiTranslateError {
+    TooLarge(String),
+    Invalid(String),
+}
+
+impl GeminiTranslateError {
+    fn into_message(self) -> String {
+        match self {
+            Self::TooLarge(m) | Self::Invalid(m) => m,
+        }
+    }
+}
 
 /// Typed error returned when translating a batch request to an upstream provider format.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,8 +183,22 @@ pub struct CreateBatchInput<'a> {
 pub fn translate_create_batch(
     input: &CreateBatchInput<'_>,
 ) -> Result<TranslatedRequest, TranslateError> {
-    match input.protocol {
-        "openai" => {
+    translate_create_batch_bounded(input, OPENAI_MAX_FILE_BYTES)
+}
+
+/// Internal bounded variant of [`translate_create_batch`] capping serialized body bytes at `max_file_bytes`.
+pub(crate) fn translate_create_batch_bounded(
+    input: &CreateBatchInput<'_>,
+    max_file_bytes: usize,
+) -> Result<TranslatedRequest, TranslateError> {
+    let Some(proto) = Protocol::parse(input.protocol) else {
+        return Err(TranslateError::Config(format!(
+            "unsupported batch provider protocol `{}`",
+            input.protocol
+        )));
+    };
+    match proto {
+        Protocol::OpenAi => {
             #[derive(Serialize)]
             struct OpenAICreate<'a> {
                 input_file_id: &'a str,
@@ -140,26 +228,28 @@ pub fn translate_create_batch(
                 body,
             })
         }
-        "anthropic" => {
-            translate_anthropic_create(input.model, input.endpoint, input.items, input.opts)
-        }
-        "gemini" => translate_gemini_create(
+        Protocol::Anthropic => translate_anthropic_create(
+            input.model,
+            input.endpoint,
+            input.items,
+            input.opts,
+            max_file_bytes,
+        ),
+        Protocol::Gemini => translate_gemini_create(
             input.model,
             input.endpoint,
             input.input_file_id,
             input.upstream_file_id,
             input.items,
             input.opts,
+            max_file_bytes,
         ),
-        "bedrock" => translate_bedrock_create(
+        Protocol::Bedrock => translate_bedrock_create(
             input.model,
             input.busbar_batch_id,
             input.input_file_id,
             input.opts,
         ),
-        other => Err(TranslateError::Config(format!(
-            "unsupported batch provider protocol `{other}`"
-        ))),
     }
 }
 
@@ -375,10 +465,80 @@ struct ChatCompletionBody<'a> {
 }
 
 #[derive(Serialize)]
+struct TextChoice {
+    text: String,
+    index: u32,
+    logprobs: Option<()>,
+    finish_reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct TextCompletionBody<'a> {
+    id: String,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [TextChoice; 1],
+    usage: ChatUsage,
+}
+
+#[derive(Serialize)]
+struct ResponseTextPart {
+    #[serde(rename = "type")]
+    ptype: &'static str,
+    text: String,
+    annotations: [(); 0],
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponsesOutputItem {
+    Message {
+        id: String,
+        status: &'static str,
+        role: &'static str,
+        content: [ResponseTextPart; 1],
+    },
+    FunctionCall {
+        id: String,
+        call_id: String,
+        name: String,
+        arguments: String,
+        status: &'static str,
+    },
+}
+
+#[derive(Serialize)]
+struct ResponsesUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+}
+
+#[derive(Serialize)]
+struct ResponsesBody<'a> {
+    id: String,
+    object: &'static str,
+    created_at: u64,
+    status: &'static str,
+    model: &'a str,
+    output: Vec<ResponsesOutputItem>,
+    usage: ResponsesUsage,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EndpointOutputBody<'a> {
+    Chat(ChatCompletionBody<'a>),
+    Text(TextCompletionBody<'a>),
+    Responses(ResponsesBody<'a>),
+}
+
+#[derive(Serialize)]
 struct TypedBatchOutputResponse<'a> {
     status_code: u16,
     request_id: &'a str,
-    body: ChatCompletionBody<'a>,
+    body: EndpointOutputBody<'a>,
 }
 
 #[derive(Serialize)]
@@ -387,6 +547,154 @@ struct TypedBatchOutputLine<'a> {
     custom_id: String,
     response: Option<TypedBatchOutputResponse<'a>>,
     error: Option<BatchOutputError>,
+}
+
+struct SuccessLineArgs<'a> {
+    idx: usize,
+    custom_id: String,
+    endpoint: &'a str,
+    req_id: &'a str,
+    created_at: u64,
+    model: &'a str,
+    content_text: String,
+    tool_calls: Vec<OpenAIToolCall>,
+    finish_reason: &'static str,
+    in_tok: u64,
+    out_tok: u64,
+}
+
+fn push_success_output_line(
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+    args: SuccessLineArgs<'_>,
+) -> Result<(), ResultsError> {
+    let total_tokens = args.in_tok.saturating_add(args.out_tok);
+    let body = match args.endpoint {
+        "/v1/completions" => EndpointOutputBody::Text(TextCompletionBody {
+            id: format!("cmpl-{}", args.req_id),
+            object: "text_completion",
+            created: args.created_at,
+            model: args.model,
+            choices: [TextChoice {
+                text: args.content_text,
+                index: 0,
+                logprobs: None,
+                finish_reason: args.finish_reason,
+            }],
+            usage: ChatUsage {
+                prompt_tokens: args.in_tok,
+                completion_tokens: args.out_tok,
+                total_tokens,
+            },
+        }),
+        "/v1/responses" => {
+            let mut output = Vec::with_capacity(1 + args.tool_calls.len());
+            if !args.content_text.is_empty() || args.tool_calls.is_empty() {
+                output.push(ResponsesOutputItem::Message {
+                    id: format!("msg_{}", args.req_id),
+                    status: "completed",
+                    role: "assistant",
+                    content: [ResponseTextPart {
+                        ptype: "output_text",
+                        text: args.content_text,
+                        annotations: [],
+                    }],
+                });
+            }
+            for tc in args.tool_calls {
+                output.push(ResponsesOutputItem::FunctionCall {
+                    id: format!("fc_{}", tc.id),
+                    call_id: tc.id,
+                    name: tc.function.name,
+                    arguments: tc.function.arguments,
+                    status: "completed",
+                });
+            }
+            EndpointOutputBody::Responses(ResponsesBody {
+                id: format!("resp_{}", args.req_id),
+                object: "response",
+                created_at: args.created_at,
+                status: "completed",
+                model: args.model,
+                output,
+                usage: ResponsesUsage {
+                    input_tokens: args.in_tok,
+                    output_tokens: args.out_tok,
+                    total_tokens,
+                },
+            })
+        }
+        _ => {
+            let content = if args.content_text.is_empty() && !args.tool_calls.is_empty() {
+                None
+            } else {
+                Some(args.content_text)
+            };
+            EndpointOutputBody::Chat(ChatCompletionBody {
+                id: format!("chatcmpl-{}", args.req_id),
+                object: "chat.completion",
+                created: args.created_at,
+                model: args.model,
+                choices: [ChatChoice {
+                    index: 0,
+                    message: ChatMessage {
+                        role: "assistant",
+                        content,
+                        tool_calls: args.tool_calls,
+                    },
+                    finish_reason: args.finish_reason,
+                }],
+                usage: ChatUsage {
+                    prompt_tokens: args.in_tok,
+                    completion_tokens: args.out_tok,
+                    total_tokens,
+                },
+            })
+        }
+    };
+
+    let out_line = TypedBatchOutputLine {
+        id: format!("batch_req_{}", args.idx),
+        custom_id: args.custom_id,
+        response: Some(TypedBatchOutputResponse {
+            status_code: 200,
+            request_id: args.req_id,
+            body,
+        }),
+        error: None,
+    };
+    let encoded = json::to_vec(&out_line)
+        .map_err(|_| ResultsError::Malformed(String::from("failed to encode output line")))?;
+    if out.len().saturating_add(encoded.len()).saturating_add(1) > max_output_bytes {
+        return Err(ResultsError::OutputLimitExceeded);
+    }
+    out.extend_from_slice(&encoded);
+    out.push(b'\n');
+    Ok(())
+}
+
+fn push_error_output_line(
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+    idx: usize,
+    custom_id: String,
+    code: String,
+    message: String,
+) -> Result<(), ResultsError> {
+    let err_line = TypedBatchOutputLine {
+        id: format!("batch_req_{idx}"),
+        custom_id,
+        response: None,
+        error: Some(BatchOutputError { code, message }),
+    };
+    let encoded = json::to_vec(&err_line)
+        .map_err(|_| ResultsError::Malformed(String::from("failed to encode error line")))?;
+    if out.len().saturating_add(encoded.len()).saturating_add(1) > max_output_bytes {
+        return Err(ResultsError::OutputLimitExceeded);
+    }
+    out.extend_from_slice(&encoded);
+    out.push(b'\n');
+    Ok(())
 }
 
 fn encode_json_args_string(val: Option<&Value>) -> String {
@@ -405,31 +713,167 @@ pub fn translate_anthropic_results_jsonl(
     raw_jsonl: &[u8],
     default_model: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, BatchUsage), String> {
-    let (ok_out, err_out, usage, _) =
-        translate_anthropic_results_inner(raw_jsonl, default_model, 0, true, true)?;
+    let limits = ResultsLimits {
+        max_output_bytes: OPENAI_MAX_FILE_BYTES,
+        max_lines: DEFAULT_MAX_REQUESTS_PER_BATCH,
+    };
+    let (ok_out, err_out, usage, _, _) = translate_anthropic_results_inner(
+        raw_jsonl,
+        default_model,
+        "/v1/chat/completions",
+        0,
+        true,
+        true,
+        limits,
+    )
+    .map_err(ResultsError::into_message)?;
     Ok((ok_out, err_out, usage))
 }
 
 /// Translate Anthropic Message Batches `results_url` JSONL into only the requested projection
-/// (`output` or `error` JSONL) along with aggregated token usage and `cache_write` tokens.
+/// (`output` or `error` JSONL) along with aggregated token usage, `cache_write` tokens, and `succeeded_count`.
 pub(crate) fn translate_anthropic_results_projection(
     raw_jsonl: &[u8],
     default_model: &str,
+    endpoint: &str,
     created_at: u64,
     is_error_projection: bool,
-) -> Result<(Vec<u8>, BatchUsage, u64), String> {
-    let (ok_out, err_out, usage, cache_write) = translate_anthropic_results_inner(
+    limits: ResultsLimits,
+) -> Result<(Vec<u8>, BatchUsage, u64, u64), ResultsError> {
+    let (ok_out, err_out, usage, cache_write, succeeded_count) = translate_anthropic_results_inner(
         raw_jsonl,
         default_model,
+        endpoint,
         created_at,
         !is_error_projection,
         is_error_projection,
+        limits,
     )?;
     if is_error_projection {
-        Ok((err_out, usage, cache_write))
+        Ok((err_out, usage, cache_write, succeeded_count))
     } else {
-        Ok((ok_out, usage, cache_write))
+        Ok((ok_out, usage, cache_write, succeeded_count))
     }
+}
+
+/// Validate Anthropic results JSONL and aggregate usage without allocating or serializing output lines.
+pub(crate) fn aggregate_anthropic_results_usage(
+    raw_jsonl: &[u8],
+    max_lines: usize,
+) -> Result<(BatchUsage, u64, u64), String> {
+    #[derive(Deserialize)]
+    struct UsageMessage {
+        #[serde(default)]
+        usage: Option<AnthUsage>,
+    }
+    #[derive(Deserialize)]
+    struct UsageResult {
+        #[serde(default, rename = "type")]
+        rtype: Option<String>,
+        #[serde(default)]
+        message: Option<UsageMessage>,
+        #[serde(default)]
+        error: Option<IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct UsageLine {
+        #[serde(default)]
+        custom_id: Option<String>,
+        #[serde(default)]
+        result: Option<UsageResult>,
+    }
+
+    let text = std::str::from_utf8(raw_jsonl)
+        .map_err(|_| String::from("Anthropic results JSONL is not valid UTF-8"))?;
+    let mut total_usage = BatchUsage::default();
+    let mut total_cache_write = 0u64;
+    let mut succeeded_count = 0u64;
+    let mut total_lines = 0usize;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if total_lines >= max_lines {
+            return Err(String::from(
+                "Anthropic results JSONL exceeds max_requests_per_batch",
+            ));
+        }
+        total_lines += 1;
+        let parsed: UsageLine = json::parse_str(trimmed)
+            .map_err(|e| format!("invalid Anthropic result JSONL on line {}: {e}", idx + 1))?;
+        let Some(cid) = parsed.custom_id.as_deref() else {
+            return Err(format!(
+                "Anthropic result line {} missing `custom_id`",
+                idx + 1
+            ));
+        };
+        if cid.is_empty() {
+            return Err(format!(
+                "Anthropic result line {} has empty `custom_id`",
+                idx + 1
+            ));
+        }
+        let Some(result) = parsed.result else {
+            return Err(format!(
+                "Anthropic result line {} missing `result`",
+                idx + 1
+            ));
+        };
+        let _ = result.error;
+        let rtype = result
+            .rtype
+            .as_deref()
+            .ok_or_else(|| format!("Anthropic result line {} missing `result.type`", idx + 1))?;
+        match rtype {
+            "succeeded" => {
+                let Some(msg) = result.message else {
+                    return Err(format!(
+                        "Anthropic succeeded line {} missing `result.message`",
+                        idx + 1
+                    ));
+                };
+                succeeded_count = succeeded_count.saturating_add(1);
+                if let Some(usage) = msg.usage.as_ref() {
+                    accumulate_anthropic_usage(usage, &mut total_usage, &mut total_cache_write);
+                }
+            }
+            "errored" | "canceled" | "expired" => {}
+            other => {
+                return Err(format!(
+                    "Anthropic result line {} has unknown `result.type` `{other}`",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    Ok((total_usage, total_cache_write, succeeded_count))
+}
+
+fn accumulate_anthropic_usage(
+    usage: &AnthUsage,
+    total_usage: &mut BatchUsage,
+    total_cache_write: &mut u64,
+) -> (u64, u64) {
+    let total_in_tok = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_input_tokens)
+        .saturating_add(usage.cache_creation_input_tokens);
+    total_usage.input_tokens = total_usage.input_tokens.saturating_add(total_in_tok);
+    total_usage.output_tokens = total_usage
+        .output_tokens
+        .saturating_add(usage.output_tokens);
+    total_usage.input_tokens_details.cached_tokens = total_usage
+        .input_tokens_details
+        .cached_tokens
+        .saturating_add(usage.cache_read_input_tokens);
+    *total_cache_write = total_cache_write.saturating_add(usage.cache_creation_input_tokens);
+    total_usage.total_tokens = total_usage
+        .input_tokens
+        .saturating_add(total_usage.output_tokens);
+    (total_in_tok, usage.output_tokens)
 }
 
 #[derive(Deserialize)]
@@ -508,106 +952,211 @@ struct AnthErrorInner {
     message: Option<String>,
 }
 
+type TranslatedResults = (Vec<u8>, Vec<u8>, BatchUsage, u64, u64);
+
 fn translate_anthropic_results_inner(
     raw_jsonl: &[u8],
     default_model: &str,
+    endpoint: &str,
     created_at: u64,
     build_ok: bool,
     build_err: bool,
-) -> Result<(Vec<u8>, Vec<u8>, BatchUsage, u64), String> {
-    let text = std::str::from_utf8(raw_jsonl)
-        .map_err(|_| String::from("Anthropic results JSONL is not valid UTF-8"))?;
+    limits: ResultsLimits,
+) -> Result<TranslatedResults, ResultsError> {
+    #[derive(Deserialize)]
+    struct AnthResultErrOnly {
+        #[serde(default, rename = "type")]
+        rtype: Option<String>,
+        #[serde(default)]
+        message: Option<IgnoredAny>,
+        #[serde(default)]
+        error: Option<AnthErrorWrap>,
+    }
+    #[derive(Deserialize)]
+    struct AnthResultLineErrOnly {
+        #[serde(default)]
+        custom_id: Option<String>,
+        #[serde(default)]
+        result: Option<AnthResultErrOnly>,
+    }
+
+    let text = std::str::from_utf8(raw_jsonl).map_err(|_| {
+        ResultsError::Malformed(String::from("Anthropic results JSONL is not valid UTF-8"))
+    })?;
     let mut ok_out = if build_ok {
-        Vec::with_capacity(raw_jsonl.len())
+        Vec::with_capacity(raw_jsonl.len().min(limits.max_output_bytes))
     } else {
         Vec::new()
     };
     let mut err_out = if build_err {
-        Vec::with_capacity(raw_jsonl.len() / 8 + 64)
+        Vec::with_capacity((raw_jsonl.len() / 8 + 64).min(limits.max_output_bytes))
     } else {
         Vec::new()
     };
     let mut total_usage = BatchUsage::default();
     let mut total_cache_write = 0u64;
+    let mut succeeded_count = 0u64;
+    let mut total_lines = 0usize;
 
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: AnthResultLine = json::parse_str(trimmed)
-            .map_err(|e| format!("invalid Anthropic result JSONL on line {}: {e}", idx + 1))?;
-        let custom_id = parsed
-            .custom_id
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| String::from("unknown"));
-        let result = parsed.result;
-        let rtype = result
-            .as_ref()
-            .and_then(|r| r.rtype.as_deref())
-            .unwrap_or("errored");
+        if total_lines >= limits.max_lines {
+            return Err(ResultsError::OutputLimitExceeded);
+        }
+        total_lines += 1;
 
-        if rtype == "succeeded" {
-            let msg = result.and_then(|r| r.message);
-            let usage = msg.as_ref().and_then(|m| m.usage.as_ref());
-            let in_tok = usage.map_or(0, |u| u.input_tokens);
-            let out_tok = usage.map_or(0, |u| u.output_tokens);
-            let cache_read = usage.map_or(0, |u| u.cache_read_input_tokens);
-            let cache_write = usage.map_or(0, |u| u.cache_creation_input_tokens);
+        if !build_ok {
+            let parsed: AnthResultLineErrOnly = json::parse_str(trimmed).map_err(|e| {
+                ResultsError::Malformed(format!(
+                    "invalid Anthropic result JSONL on line {}: {e}",
+                    idx + 1
+                ))
+            })?;
+            let custom_id = parsed.custom_id.filter(|s| !s.is_empty()).ok_or_else(|| {
+                ResultsError::Malformed(format!(
+                    "Anthropic result line {} missing non-empty `custom_id`",
+                    idx + 1
+                ))
+            })?;
+            let result = parsed.result.ok_or_else(|| {
+                ResultsError::Malformed(format!(
+                    "Anthropic result line {} missing `result`",
+                    idx + 1
+                ))
+            })?;
+            let rtype = result.rtype.as_deref().ok_or_else(|| {
+                ResultsError::Malformed(format!(
+                    "Anthropic result line {} missing `result.type`",
+                    idx + 1
+                ))
+            })?;
+            match rtype {
+                "succeeded" => {
+                    if result.message.is_none() {
+                        return Err(ResultsError::Malformed(format!(
+                            "Anthropic succeeded line {} missing `result.message`",
+                            idx + 1
+                        )));
+                    }
+                    succeeded_count = succeeded_count.saturating_add(1);
+                }
+                "errored" | "canceled" | "expired" => {
+                    if build_err {
+                        let err_wrap = result.error.as_ref();
+                        let err_msg = err_wrap
+                            .and_then(|e| {
+                                e.error
+                                    .as_ref()
+                                    .and_then(|inner| inner.message.as_deref())
+                                    .or(e.message.as_deref())
+                            })
+                            .unwrap_or(rtype)
+                            .to_owned();
+                        let err_code = err_wrap
+                            .and_then(|e| {
+                                e.error
+                                    .as_ref()
+                                    .and_then(|inner| inner.etype.as_deref())
+                                    .or(e.etype.as_deref())
+                            })
+                            .unwrap_or(rtype)
+                            .to_owned();
+                        push_error_output_line(
+                            &mut err_out,
+                            limits.max_output_bytes,
+                            idx,
+                            custom_id,
+                            err_code,
+                            err_msg,
+                        )?;
+                    }
+                }
+                other => {
+                    return Err(ResultsError::Malformed(format!(
+                        "Anthropic result line {} has unknown `result.type` `{other}`",
+                        idx + 1
+                    )));
+                }
+            }
+            continue;
+        }
 
-            let total_in_tok = in_tok
-                .saturating_add(cache_read)
-                .saturating_add(cache_write);
-            total_usage.input_tokens = total_usage.input_tokens.saturating_add(total_in_tok);
-            total_usage.output_tokens = total_usage.output_tokens.saturating_add(out_tok);
-            total_usage.input_tokens_details.cached_tokens = total_usage
-                .input_tokens_details
-                .cached_tokens
-                .saturating_add(cache_read);
-            total_cache_write = total_cache_write.saturating_add(cache_write);
-            total_usage.total_tokens = total_usage
-                .input_tokens
-                .saturating_add(total_usage.output_tokens);
+        let parsed: AnthResultLine = json::parse_str(trimmed).map_err(|e| {
+            ResultsError::Malformed(format!(
+                "invalid Anthropic result JSONL on line {}: {e}",
+                idx + 1
+            ))
+        })?;
+        let custom_id = parsed.custom_id.filter(|s| !s.is_empty()).ok_or_else(|| {
+            ResultsError::Malformed(format!(
+                "Anthropic result line {} missing non-empty `custom_id`",
+                idx + 1
+            ))
+        })?;
+        let result = parsed.result.ok_or_else(|| {
+            ResultsError::Malformed(format!(
+                "Anthropic result line {} missing `result`",
+                idx + 1
+            ))
+        })?;
+        let rtype = result.rtype.as_deref().ok_or_else(|| {
+            ResultsError::Malformed(format!(
+                "Anthropic result line {} missing `result.type`",
+                idx + 1
+            ))
+        })?;
 
-            if build_ok {
+        match rtype {
+            "succeeded" => {
+                let Some(msg) = result.message else {
+                    return Err(ResultsError::Malformed(format!(
+                        "Anthropic succeeded line {} missing `result.message`",
+                        idx + 1
+                    )));
+                };
+                succeeded_count = succeeded_count.saturating_add(1);
+                let (total_in_tok, out_tok) = msg.usage.as_ref().map_or((0, 0), |u| {
+                    accumulate_anthropic_usage(u, &mut total_usage, &mut total_cache_write)
+                });
                 let msg_id = msg
-                    .as_ref()
-                    .and_then(|m| m.id.as_deref())
+                    .id
+                    .as_deref()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("msg_batch");
+                    .unwrap_or("msg_batch")
+                    .to_owned();
                 let model_name = msg
-                    .as_ref()
-                    .and_then(|m| m.model.as_deref())
+                    .model
+                    .as_deref()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(default_model);
-                let stop_reason = msg
-                    .as_ref()
-                    .and_then(|m| m.stop_reason.as_deref())
-                    .unwrap_or("end_turn");
+                    .unwrap_or(default_model)
+                    .to_owned();
+                let stop_reason = msg.stop_reason.as_deref().unwrap_or("end_turn");
 
                 let mut content_text = String::new();
                 let mut tool_calls = Vec::new();
-                if let Some(m) = msg.as_ref() {
-                    for (tc_idx, block) in m.content.iter().enumerate() {
-                        if block.btype.as_deref() == Some("tool_use") {
-                            let id = block
-                                .id
-                                .clone()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| format!("call_{idx}_{tc_idx}"));
-                            let name = block.name.clone().unwrap_or_default();
-                            let arguments = encode_json_args_string(block.input.as_ref());
-                            tool_calls.push(OpenAIToolCall {
-                                id,
-                                kind: "function",
-                                function: OpenAIToolCallFn { name, arguments },
-                            });
-                        } else if matches!(block.btype.as_deref(), None | Some("text")) {
-                            if let Some(t) = block.text.as_deref() {
-                                if !content_text.is_empty() {
-                                    content_text.push('\n');
-                                }
-                                content_text.push_str(t);
+                for (tc_idx, block) in msg.content.into_iter().enumerate() {
+                    if block.btype.as_deref() == Some("tool_use") {
+                        let id = block
+                            .id
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("call_{idx}_{tc_idx}"));
+                        let name = block.name.unwrap_or_default();
+                        let arguments = encode_json_args_string(block.input.as_ref());
+                        tool_calls.push(OpenAIToolCall {
+                            id,
+                            kind: "function",
+                            function: OpenAIToolCallFn { name, arguments },
+                        });
+                    } else if matches!(block.btype.as_deref(), None | Some("text")) {
+                        if let Some(t) = block.text {
+                            if content_text.is_empty() {
+                                content_text = t;
+                            } else {
+                                content_text.push('\n');
+                                content_text.push_str(&t);
                             }
                         }
                     }
@@ -617,83 +1166,71 @@ fn translate_anthropic_results_inner(
                     "tool_use" => "tool_calls",
                     _ => "stop",
                 };
-                let content = if content_text.is_empty() && !tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(content_text)
-                };
-
-                let out_line = TypedBatchOutputLine {
-                    id: format!("batch_req_{idx}"),
-                    custom_id,
-                    response: Some(TypedBatchOutputResponse {
-                        status_code: 200,
-                        request_id: msg_id,
-                        body: ChatCompletionBody {
-                            id: format!("chatcmpl-{msg_id}"),
-                            object: "chat.completion",
-                            created: created_at,
-                            model: model_name,
-                            choices: [ChatChoice {
-                                index: 0,
-                                message: ChatMessage {
-                                    role: "assistant",
-                                    content,
-                                    tool_calls,
-                                },
-                                finish_reason,
-                            }],
-                            usage: ChatUsage {
-                                prompt_tokens: total_in_tok,
-                                completion_tokens: out_tok,
-                                total_tokens: total_in_tok.saturating_add(out_tok),
-                            },
-                        },
-                    }),
-                    error: None,
-                };
-                let encoded = json::to_vec(&out_line)
-                    .map_err(|_| String::from("failed to encode translated OpenAI output line"))?;
-                ok_out.extend_from_slice(&encoded);
-                ok_out.push(b'\n');
+                push_success_output_line(
+                    &mut ok_out,
+                    limits.max_output_bytes,
+                    SuccessLineArgs {
+                        idx,
+                        custom_id,
+                        endpoint,
+                        req_id: &msg_id,
+                        created_at,
+                        model: &model_name,
+                        content_text,
+                        tool_calls,
+                        finish_reason,
+                        in_tok: total_in_tok,
+                        out_tok,
+                    },
+                )?;
             }
-        } else if build_err {
-            let err_wrap = result.as_ref().and_then(|r| r.error.as_ref());
-            let err_msg = err_wrap
-                .and_then(|e| {
-                    e.error
-                        .as_ref()
-                        .and_then(|inner| inner.message.as_deref())
-                        .or(e.message.as_deref())
-                })
-                .unwrap_or(rtype)
-                .to_owned();
-            let err_code = err_wrap
-                .and_then(|e| {
-                    e.error
-                        .as_ref()
-                        .and_then(|inner| inner.etype.as_deref())
-                        .or(e.etype.as_deref())
-                })
-                .unwrap_or(rtype)
-                .to_owned();
-            let err_line = TypedBatchOutputLine {
-                id: format!("batch_req_{idx}"),
-                custom_id,
-                response: None,
-                error: Some(BatchOutputError {
-                    code: err_code,
-                    message: err_msg,
-                }),
-            };
-            let encoded = json::to_vec(&err_line)
-                .map_err(|_| String::from("failed to encode translated OpenAI error line"))?;
-            err_out.extend_from_slice(&encoded);
-            err_out.push(b'\n');
+            "errored" | "canceled" | "expired" => {
+                if build_err {
+                    let err_wrap = result.error.as_ref();
+                    let err_msg = err_wrap
+                        .and_then(|e| {
+                            e.error
+                                .as_ref()
+                                .and_then(|inner| inner.message.as_deref())
+                                .or(e.message.as_deref())
+                        })
+                        .unwrap_or(rtype)
+                        .to_owned();
+                    let err_code = err_wrap
+                        .and_then(|e| {
+                            e.error
+                                .as_ref()
+                                .and_then(|inner| inner.etype.as_deref())
+                                .or(e.etype.as_deref())
+                        })
+                        .unwrap_or(rtype)
+                        .to_owned();
+                    push_error_output_line(
+                        &mut err_out,
+                        limits.max_output_bytes,
+                        idx,
+                        custom_id,
+                        err_code,
+                        err_msg,
+                    )?;
+                }
+            }
+            other => {
+                return Err(ResultsError::Malformed(format!(
+                    "Anthropic result line {} has unknown `result.type` `{other}`",
+                    idx + 1
+                )));
+            }
         }
     }
 
-    Ok((ok_out, err_out, total_usage, total_cache_write))
+    Ok((
+        ok_out,
+        err_out,
+        total_usage,
+        total_cache_write,
+        succeeded_count,
+    ))
 }
 
 fn is_supported_text_endpoint(endpoint: &str) -> bool {
@@ -701,22 +1238,6 @@ fn is_supported_text_endpoint(endpoint: &str) -> bool {
         endpoint,
         "/v1/chat/completions" | "/v1/completions" | "/v1/responses"
     )
-}
-
-fn read_max_output_tokens(body: &Value) -> Option<u64> {
-    body.get("max_completion_tokens")
-        .and_then(Value::as_u64)
-        .filter(|&v| v > 0)
-        .or_else(|| {
-            body.get("max_output_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0)
-        })
-        .or_else(|| {
-            body.get("max_tokens")
-                .and_then(Value::as_u64)
-                .filter(|&v| v > 0)
-        })
 }
 
 fn extract_openai_chat_parts(body: &Value) -> (Vec<String>, Vec<(&'static str, String)>) {
@@ -731,8 +1252,11 @@ fn extract_openai_chat_parts(body: &Value) -> (Vec<String>, Vec<(&'static str, S
 
     if let Some(arr) = body.get("messages").and_then(Value::as_array) {
         for m in arr {
-            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-            let content = extract_message_text(m.get("content"));
+            let Some(obj) = m.as_object() else {
+                continue;
+            };
+            let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
+            let content = extract_message_text(obj.get("content"));
             if role == "system" || role == "developer" {
                 if !content.is_empty() {
                     system_parts.push(content);
@@ -786,6 +1310,7 @@ fn translate_anthropic_create(
     endpoint: &str,
     items: &[BatchInputLine],
     opts: &ProviderOptions,
+    max_file_bytes: usize,
 ) -> Result<TranslatedRequest, TranslateError> {
     if !is_supported_text_endpoint(endpoint) {
         return Err(TranslateError::Invalid(format!(
@@ -819,6 +1344,17 @@ fn translate_anthropic_create(
 
     let mut requests = Vec::with_capacity(items.len());
     for item in items {
+        if !(1..=64).contains(&item.custom_id.len())
+            || !item
+                .custom_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(TranslateError::Invalid(format!(
+                "Anthropic custom_id `{}` must match ^[a-zA-Z0-9_-]{{1,64}}$",
+                item.custom_id
+            )));
+        }
         let model = item
             .body
             .get("model")
@@ -826,14 +1362,29 @@ fn translate_anthropic_create(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_model)
             .to_owned();
-        let max_tokens = read_max_output_tokens(&item.body).unwrap_or(1024);
+        let max_tokens = read_max_output_tokens(&item.body).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
         let temperature = item.body.get("temperature").and_then(|v| v.as_f64());
 
-        let (system_parts, turns) = extract_openai_chat_parts(&item.body);
-        let messages = turns
-            .into_iter()
-            .map(|(role, content)| AnthMsg { role, content })
-            .collect();
+        let (system_parts, raw_turns) = extract_openai_chat_parts(&item.body);
+        let mut messages: Vec<AnthMsg> = Vec::with_capacity(raw_turns.len());
+        for (role, content) in raw_turns {
+            if content.is_empty() {
+                return Err(TranslateError::Invalid(String::from(
+                    "Anthropic message content must not be empty",
+                )));
+            }
+            if let Some(last) = messages.last_mut().filter(|m| m.role == role) {
+                last.content.push_str("\n\n");
+                last.content.push_str(&content);
+            } else {
+                messages.push(AnthMsg { role, content });
+            }
+        }
+        if messages.first().is_none_or(|m| m.role != "user") {
+            return Err(TranslateError::Invalid(String::from(
+                "Anthropic messages must be non-empty and start with role `user`",
+            )));
+        }
         let system = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
 
         requests.push(AnthItem {
@@ -853,6 +1404,11 @@ fn translate_anthropic_create(
             "failed to encode Anthropic Message Batches payload",
         ))
     })?;
+    if body.len() > max_file_bytes {
+        return Err(TranslateError::Invalid(String::from(
+            "translated Anthropic batch payload exceeds max_file_bytes",
+        )));
+    }
     Ok(TranslatedRequest {
         method: "POST",
         path: String::from("/v1/messages/batches"),
@@ -1066,15 +1622,25 @@ fn build_gemini_generate_request(body: &Value) -> GemGenReq {
 
 /// Stream-translate an OpenAI Batch JSONL file into Gemini `batchGenerateContent` JSONL lines.
 pub fn translate_openai_jsonl_to_gemini_jsonl(raw_jsonl: &[u8]) -> Result<Vec<u8>, String> {
+    translate_openai_jsonl_to_gemini_jsonl_bounded(raw_jsonl, OPENAI_MAX_FILE_BYTES)
+        .map_err(GeminiTranslateError::into_message)
+}
+
+/// Bounded variant of [`translate_openai_jsonl_to_gemini_jsonl`] enforcing `max_bytes`.
+pub(crate) fn translate_openai_jsonl_to_gemini_jsonl_bounded(
+    raw_jsonl: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, GeminiTranslateError> {
     #[derive(Serialize)]
     struct GemJsonlLine {
         key: String,
         request: GemGenReq,
     }
 
-    let text = std::str::from_utf8(raw_jsonl)
-        .map_err(|_| String::from("batch input file must be valid UTF-8 JSONL"))?;
-    let mut out = Vec::with_capacity(raw_jsonl.len());
+    let text = std::str::from_utf8(raw_jsonl).map_err(|_| {
+        GeminiTranslateError::Invalid(String::from("batch input file must be valid UTF-8 JSONL"))
+    })?;
+    let mut out = Vec::with_capacity(raw_jsonl.len().min(max_bytes));
     let mut count = 0u64;
 
     for (idx, line) in text.lines().enumerate() {
@@ -1082,27 +1648,84 @@ pub fn translate_openai_jsonl_to_gemini_jsonl(raw_jsonl: &[u8]) -> Result<Vec<u8
         if trimmed.is_empty() {
             continue;
         }
-        let item: BatchInputLine = json::parse_str(trimmed)
-            .map_err(|e| format!("invalid JSONL item on line {}: {e}", idx + 1))?;
+        let item: BatchInputLine = json::parse_str(trimmed).map_err(|e| {
+            GeminiTranslateError::Invalid(format!("invalid JSONL item on line {}: {e}", idx + 1))
+        })?;
         if !is_supported_text_endpoint(&item.url) {
-            return Err(format!(
+            return Err(GeminiTranslateError::Invalid(format!(
                 "endpoint `{}` is not supported for provider `gemini`",
                 item.url
-            ));
+            )));
         }
         let translated = GemJsonlLine {
             key: item.custom_id,
             request: build_gemini_generate_request(&item.body),
         };
-        let encoded = json::to_vec(&translated)
-            .map_err(|_| String::from("failed to encode Gemini JSONL request line"))?;
+        let encoded = json::to_vec(&translated).map_err(|_| {
+            GeminiTranslateError::Invalid(String::from(
+                "failed to encode Gemini JSONL request line",
+            ))
+        })?;
+        if out.len().saturating_add(encoded.len()).saturating_add(1) > max_bytes {
+            return Err(GeminiTranslateError::TooLarge(format!(
+                "translated Gemini JSONL exceeds max_file_bytes ({} > {max_bytes})",
+                out.len().saturating_add(encoded.len()).saturating_add(1)
+            )));
+        }
         out.extend_from_slice(&encoded);
         out.push(b'\n');
         count += 1;
     }
 
     if count == 0 {
-        return Err(String::from("batch JSONL file contains zero requests"));
+        return Err(GeminiTranslateError::Invalid(String::from(
+            "batch JSONL file contains zero requests",
+        )));
+    }
+    Ok(out)
+}
+
+/// Translate already-parsed OpenAI Batch items into Gemini JSONL without re-parsing raw JSONL.
+pub(crate) fn translate_openai_items_to_gemini_jsonl_bounded(
+    items: &[BatchInputLine],
+    max_bytes: usize,
+) -> Result<Vec<u8>, GeminiTranslateError> {
+    #[derive(Serialize)]
+    struct GemJsonlLine<'a> {
+        key: &'a str,
+        request: GemGenReq,
+    }
+
+    if items.is_empty() {
+        return Err(GeminiTranslateError::Invalid(String::from(
+            "batch JSONL file contains zero requests",
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len().saturating_mul(256).min(max_bytes));
+    for item in items {
+        if !is_supported_text_endpoint(&item.url) {
+            return Err(GeminiTranslateError::Invalid(format!(
+                "endpoint `{}` is not supported for provider `gemini`",
+                item.url
+            )));
+        }
+        let translated = GemJsonlLine {
+            key: &item.custom_id,
+            request: build_gemini_generate_request(&item.body),
+        };
+        let encoded = json::to_vec(&translated).map_err(|_| {
+            GeminiTranslateError::Invalid(String::from(
+                "failed to encode Gemini JSONL request line",
+            ))
+        })?;
+        if out.len().saturating_add(encoded.len()).saturating_add(1) > max_bytes {
+            return Err(GeminiTranslateError::TooLarge(format!(
+                "translated Gemini JSONL exceeds max_file_bytes ({} > {max_bytes})",
+                out.len().saturating_add(encoded.len()).saturating_add(1)
+            )));
+        }
+        out.extend_from_slice(&encoded);
+        out.push(b'\n');
     }
     Ok(out)
 }
@@ -1113,22 +1736,39 @@ pub fn translate_gemini_results_jsonl(
     raw_jsonl: &[u8],
     default_model: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, BatchUsage), String> {
-    translate_gemini_results_inner(raw_jsonl, default_model, 0, true, true)
+    let limits = ResultsLimits {
+        max_output_bytes: OPENAI_MAX_FILE_BYTES,
+        max_lines: DEFAULT_MAX_REQUESTS_PER_BATCH,
+    };
+    translate_gemini_results_inner(
+        raw_jsonl,
+        default_model,
+        "/v1/chat/completions",
+        0,
+        true,
+        true,
+        limits,
+    )
+    .map_err(ResultsError::into_message)
 }
 
 /// Translate Gemini batch results JSONL into only the requested projection (`output` or `error`).
 pub(crate) fn translate_gemini_results_projection(
     raw_jsonl: &[u8],
     default_model: &str,
+    endpoint: &str,
     created_at: u64,
     is_error_projection: bool,
-) -> Result<(Vec<u8>, BatchUsage), String> {
+    limits: ResultsLimits,
+) -> Result<(Vec<u8>, BatchUsage), ResultsError> {
     let (ok_out, err_out, usage) = translate_gemini_results_inner(
         raw_jsonl,
         default_model,
+        endpoint,
         created_at,
         !is_error_projection,
         is_error_projection,
+        limits,
     )?;
     if is_error_projection {
         Ok((err_out, usage))
@@ -1217,31 +1857,106 @@ struct GemUsageMeta {
 fn translate_gemini_results_inner(
     raw_jsonl: &[u8],
     default_model: &str,
+    endpoint: &str,
     created_at: u64,
     build_ok: bool,
     build_err: bool,
-) -> Result<(Vec<u8>, Vec<u8>, BatchUsage), String> {
-    let text = std::str::from_utf8(raw_jsonl)
-        .map_err(|_| String::from("Gemini results JSONL is not valid UTF-8"))?;
+    limits: ResultsLimits,
+) -> Result<(Vec<u8>, Vec<u8>, BatchUsage), ResultsError> {
+    #[derive(Deserialize)]
+    struct GemResultLineErrOnly {
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        response: Option<IgnoredAny>,
+        #[serde(default)]
+        status: Option<GemResultStatus>,
+        #[serde(default)]
+        error: Option<GemResultStatus>,
+    }
+
+    let text = std::str::from_utf8(raw_jsonl).map_err(|_| {
+        ResultsError::Malformed(String::from("Gemini results JSONL is not valid UTF-8"))
+    })?;
     let mut ok_out = if build_ok {
-        Vec::with_capacity(raw_jsonl.len())
+        Vec::with_capacity(raw_jsonl.len().min(limits.max_output_bytes))
     } else {
         Vec::new()
     };
     let mut err_out = if build_err {
-        Vec::with_capacity(raw_jsonl.len() / 8 + 64)
+        Vec::with_capacity((raw_jsonl.len() / 8 + 64).min(limits.max_output_bytes))
     } else {
         Vec::new()
     };
     let mut total_usage = BatchUsage::default();
+    let mut total_lines = 0usize;
 
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: GemResultLine = json::parse_str(trimmed)
-            .map_err(|e| format!("invalid Gemini result JSONL on line {}: {e}", idx + 1))?;
+        if total_lines >= limits.max_lines {
+            return Err(ResultsError::OutputLimitExceeded);
+        }
+        total_lines += 1;
+
+        if !build_ok {
+            let parsed: GemResultLineErrOnly = json::parse_str(trimmed).map_err(|e| {
+                ResultsError::Malformed(format!(
+                    "invalid Gemini result JSONL on line {}: {e}",
+                    idx + 1
+                ))
+            })?;
+            if parsed.response.is_none() && parsed.error.is_none() && parsed.status.is_none() {
+                return Err(ResultsError::Malformed(format!(
+                    "Gemini result line {} missing `response`, `error`, and `status`",
+                    idx + 1
+                )));
+            }
+            let is_err = parsed.error.is_some()
+                || parsed
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.code.is_some_and(|c| c != 0))
+                || parsed.response.is_none();
+            if is_err && build_err {
+                let custom_id = parsed
+                    .key
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| String::from("unknown"));
+                let status_obj = parsed.error.as_ref().or(parsed.status.as_ref());
+                let err_code = status_obj
+                    .and_then(|s| s.code)
+                    .map_or_else(|| String::from("gemini_batch_error"), |c| c.to_string());
+                let err_msg = status_obj
+                    .and_then(|s| s.message.clone())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| String::from("Gemini batch request failed"));
+                push_error_output_line(
+                    &mut err_out,
+                    limits.max_output_bytes,
+                    idx,
+                    custom_id,
+                    err_code,
+                    err_msg,
+                )?;
+            }
+            continue;
+        }
+
+        let parsed: GemResultLine = json::parse_str(trimmed).map_err(|e| {
+            ResultsError::Malformed(format!(
+                "invalid Gemini result JSONL on line {}: {e}",
+                idx + 1
+            ))
+        })?;
+        if parsed.response.is_none() && parsed.error.is_none() && parsed.status.is_none() {
+            return Err(ResultsError::Malformed(format!(
+                "Gemini result line {} missing `response`, `error`, and `status`",
+                idx + 1
+            )));
+        }
         let custom_id = parsed
             .key
             .filter(|s| !s.is_empty())
@@ -1277,92 +1992,74 @@ fn translate_gemini_results_inner(
                     .input_tokens
                     .saturating_add(total_usage.output_tokens);
 
-                if build_ok {
-                    let req_id = resp
-                        .response_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("gem_batch");
-                    let model_name = resp
-                        .model_version
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(default_model);
-                    let mut content_text = String::new();
-                    let mut tool_calls = Vec::new();
-                    let mut raw_finish = "";
-                    if let Some(cand) = resp.candidates.first() {
-                        raw_finish = cand.finish_reason.as_deref().unwrap_or("");
-                        if let Some(c) = cand.content.as_ref() {
-                            for (tc_idx, part) in c.parts.iter().enumerate() {
-                                if let Some(t) = part.text.as_deref() {
-                                    if !content_text.is_empty() {
-                                        content_text.push('\n');
-                                    }
-                                    content_text.push_str(t);
+                let req_id = resp
+                    .response_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gem_batch")
+                    .to_owned();
+                let model_name = resp
+                    .model_version
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_model)
+                    .to_owned();
+                let mut content_text = String::new();
+                let mut tool_calls = Vec::new();
+                let mut raw_finish = String::new();
+                if let Some(cand) = resp.candidates.into_iter().next() {
+                    if let Some(fr) = cand.finish_reason {
+                        raw_finish = fr;
+                    }
+                    if let Some(c) = cand.content {
+                        for (tc_idx, part) in c.parts.into_iter().enumerate() {
+                            if let Some(t) = part.text {
+                                if content_text.is_empty() {
+                                    content_text = t;
+                                } else {
+                                    content_text.push('\n');
+                                    content_text.push_str(&t);
                                 }
-                                if let Some(fc) = part.function_call.as_ref() {
-                                    let arguments = encode_json_args_string(fc.args.as_ref());
-                                    tool_calls.push(OpenAIToolCall {
-                                        id: format!("call_{idx}_{tc_idx}"),
-                                        kind: "function",
-                                        function: OpenAIToolCallFn {
-                                            name: fc.name.clone(),
-                                            arguments,
-                                        },
-                                    });
-                                }
+                            }
+                            if let Some(fc) = part.function_call {
+                                let arguments = encode_json_args_string(fc.args.as_ref());
+                                tool_calls.push(OpenAIToolCall {
+                                    id: format!("call_{idx}_{tc_idx}"),
+                                    kind: "function",
+                                    function: OpenAIToolCallFn {
+                                        name: fc.name,
+                                        arguments,
+                                    },
+                                });
                             }
                         }
                     }
-                    let finish_reason = match raw_finish {
-                        "MAX_TOKENS" => "length",
-                        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                            "content_filter"
-                        }
-                        _ if !tool_calls.is_empty() => "tool_calls",
-                        _ => "stop",
-                    };
-                    let content = if content_text.is_empty() && !tool_calls.is_empty() {
-                        None
-                    } else {
-                        Some(content_text)
-                    };
-                    let out_line = TypedBatchOutputLine {
-                        id: format!("batch_req_{idx}"),
-                        custom_id,
-                        response: Some(TypedBatchOutputResponse {
-                            status_code: 200,
-                            request_id: req_id,
-                            body: ChatCompletionBody {
-                                id: format!("chatcmpl-{req_id}"),
-                                object: "chat.completion",
-                                created: created_at,
-                                model: model_name,
-                                choices: [ChatChoice {
-                                    index: 0,
-                                    message: ChatMessage {
-                                        role: "assistant",
-                                        content,
-                                        tool_calls,
-                                    },
-                                    finish_reason,
-                                }],
-                                usage: ChatUsage {
-                                    prompt_tokens: in_tok,
-                                    completion_tokens: out_tok,
-                                    total_tokens: in_tok.saturating_add(out_tok),
-                                },
-                            },
-                        }),
-                        error: None,
-                    };
-                    let encoded = json::to_vec(&out_line).map_err(|_| {
-                        String::from("failed to encode translated Gemini output line")
-                    })?;
-                    ok_out.extend_from_slice(&encoded);
-                    ok_out.push(b'\n');
                 }
+                let finish_reason = match raw_finish.as_str() {
+                    "MAX_TOKENS" => "length",
+                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
+                        "content_filter"
+                    }
+                    _ if !tool_calls.is_empty() => "tool_calls",
+                    _ => "stop",
+                };
+                push_success_output_line(
+                    &mut ok_out,
+                    limits.max_output_bytes,
+                    SuccessLineArgs {
+                        idx,
+                        custom_id,
+                        endpoint,
+                        req_id: &req_id,
+                        created_at,
+                        model: &model_name,
+                        content_text,
+                        tool_calls,
+                        finish_reason,
+                        in_tok,
+                        out_tok,
+                    },
+                )?;
             }
         } else if build_err {
             let err_code = status_obj
@@ -1372,19 +2069,14 @@ fn translate_gemini_results_inner(
                 .and_then(|s| s.message.clone())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| String::from("Gemini batch request failed"));
-            let err_line = TypedBatchOutputLine {
-                id: format!("batch_req_{idx}"),
+            push_error_output_line(
+                &mut err_out,
+                limits.max_output_bytes,
+                idx,
                 custom_id,
-                response: None,
-                error: Some(BatchOutputError {
-                    code: err_code,
-                    message: err_msg,
-                }),
-            };
-            let encoded = json::to_vec(&err_line)
-                .map_err(|_| String::from("failed to encode translated Gemini error line"))?;
-            err_out.extend_from_slice(&encoded);
-            err_out.push(b'\n');
+                err_code,
+                err_msg,
+            )?;
         }
     }
 
@@ -1398,6 +2090,7 @@ fn translate_gemini_create(
     upstream_file_id: &str,
     items: &[BatchInputLine],
     opts: &ProviderOptions,
+    max_file_bytes: usize,
 ) -> Result<TranslatedRequest, TranslateError> {
     if !is_supported_text_endpoint(endpoint) {
         return Err(TranslateError::Invalid(format!(
@@ -1463,7 +2156,7 @@ fn translate_gemini_create(
     let model_seg = default_model
         .strip_prefix("models/")
         .unwrap_or(default_model);
-    if !is_safe_path_id(model_seg) {
+    if !is_safe_path_id(model_seg) || model_seg.contains(':') {
         return Err(TranslateError::Invalid(String::from(
             "invalid Gemini model identifier",
         )));
@@ -1479,6 +2172,11 @@ fn translate_gemini_create(
             "failed to encode Gemini batchGenerateContent payload",
         ))
     })?;
+    if body.len() > max_file_bytes {
+        return Err(TranslateError::Invalid(String::from(
+            "translated Gemini batch payload exceeds max_file_bytes",
+        )));
+    }
 
     Ok(TranslatedRequest {
         method: "POST",
@@ -1497,27 +2195,69 @@ fn translate_gemini_response(
     let upstream_id = val
         .get("name")
         .and_then(Value::as_str)
-        .filter(|s| is_safe_resource_ref(s))
+        .filter(|s| is_safe_gemini_resource(s, "batches/"))
         .ok_or_else(|| String::from("Gemini batch response missing valid `name`"))?
         .to_owned();
     let meta = val.get("metadata");
-    let state = meta
+    let errors = val
+        .get("error")
+        .or_else(|| meta.and_then(|m| m.get("error")))
+        .filter(|v| v.is_object())
+        .map(|err_obj| {
+            let code = err_obj
+                .get("code")
+                .and_then(|c| {
+                    c.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| c.as_u64().map(|n| n.to_string()))
+                        .or_else(|| c.as_str().map(str::to_owned))
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| String::from("gemini_batch_error"));
+            let message = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Gemini batch failed")
+                .to_owned();
+            BatchErrors {
+                object: String::from("list"),
+                data: vec![BatchError {
+                    code,
+                    message,
+                    param: None,
+                    line: None,
+                }],
+            }
+        });
+    let raw_state = meta
         .and_then(|m| m.get("state"))
         .or_else(|| val.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("JOB_STATE_PENDING");
+        .and_then(Value::as_str);
 
-    let status = match state {
-        "BATCH_STATE_PENDING" | "BATCH_STATE_QUEUED" | "JOB_STATE_PENDING" | "JOB_STATE_QUEUED" => {
-            BatchStatus::Validating
+    let status = match raw_state {
+        Some(
+            "BATCH_STATE_PENDING" | "BATCH_STATE_QUEUED" | "JOB_STATE_PENDING" | "JOB_STATE_QUEUED",
+        ) => BatchStatus::Validating,
+        Some("BATCH_STATE_RUNNING" | "JOB_STATE_RUNNING") => BatchStatus::InProgress,
+        Some(
+            "BATCH_STATE_SUCCEEDED"
+            | "JOB_STATE_SUCCEEDED"
+            | "BATCH_STATE_PARTIALLY_SUCCEEDED"
+            | "JOB_STATE_PARTIALLY_SUCCEEDED",
+        ) => BatchStatus::Completed,
+        Some("BATCH_STATE_FAILED" | "JOB_STATE_FAILED") => BatchStatus::Failed,
+        Some("BATCH_STATE_CANCELLING" | "JOB_STATE_CANCELLING") => BatchStatus::Cancelling,
+        Some("BATCH_STATE_CANCELLED" | "JOB_STATE_CANCELLED") => BatchStatus::Cancelled,
+        Some("BATCH_STATE_EXPIRED" | "JOB_STATE_EXPIRED") => BatchStatus::Expired,
+        Some(other) => return Err(format!("unknown Gemini batch state `{other}`")),
+        None if errors.is_some() => BatchStatus::Failed,
+        None if val.get("done").and_then(Value::as_bool) == Some(true)
+            && val.get("response").is_some() =>
+        {
+            BatchStatus::Completed
         }
-        "BATCH_STATE_RUNNING" | "JOB_STATE_RUNNING" => BatchStatus::InProgress,
-        "BATCH_STATE_SUCCEEDED" | "JOB_STATE_SUCCEEDED" => BatchStatus::Completed,
-        "BATCH_STATE_FAILED" | "JOB_STATE_FAILED" => BatchStatus::Failed,
-        "BATCH_STATE_CANCELLING" | "JOB_STATE_CANCELLING" => BatchStatus::Cancelling,
-        "BATCH_STATE_CANCELLED" | "JOB_STATE_CANCELLED" => BatchStatus::Cancelled,
-        "BATCH_STATE_EXPIRED" | "JOB_STATE_EXPIRED" => BatchStatus::Expired,
-        _ => BatchStatus::InProgress,
+        None => return Err(String::from("Gemini batch response missing `state`")),
     };
 
     let stats = meta
@@ -1562,7 +2302,7 @@ fn translate_gemini_response(
         })
         .and_then(Value::as_str);
     let results_path = raw_results_file
-        .filter(|rp| rp.starts_with("files/") && is_safe_resource_ref(rp))
+        .filter(|rp| is_safe_gemini_resource(rp, "files/"))
         .map(str::to_owned);
 
     let usage = val
@@ -1607,7 +2347,7 @@ fn translate_gemini_response(
         object: String::from("batch"),
         endpoint: ctx.endpoint.to_owned(),
         model: ctx.model.map(str::to_owned),
-        errors: None,
+        errors,
         input_file_id: ctx.input_file_id.to_owned(),
         completion_window: ctx.completion_window.to_owned(),
         status,
@@ -1831,7 +2571,7 @@ fn translate_bedrock_response(
     })
 }
 
-fn truncate_utf8(s: &mut String, max_bytes: usize) {
+pub(crate) fn truncate_utf8(s: &mut String, max_bytes: usize) {
     if s.len() <= max_bytes {
         return;
     }
@@ -1858,6 +2598,7 @@ pub(crate) fn bound_batch_errors(errors: &mut Option<BatchErrors>) {
 
 pub(crate) fn is_safe_path_id(id: &str) -> bool {
     !id.is_empty()
+        && id != "."
         && id.len() <= 256
         && !id.contains('/')
         && !id.contains('\\')
@@ -1865,23 +2606,27 @@ pub(crate) fn is_safe_path_id(id: &str) -> bool {
         && !id.contains('%')
         && !id.contains('?')
         && !id.contains('#')
-        && !id
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        && id.bytes().all(|b| b.is_ascii_graphic())
 }
 
 pub(crate) fn is_safe_resource_ref(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 512
         && !id.starts_with('/')
-        && !id.contains("//")
+        && !id.ends_with('/')
         && !id.contains('\\')
-        && !id.contains("..")
+        && !id.contains('%')
         && !id.contains('?')
         && !id.contains('#')
-        && !id
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        && id.bytes().all(|b| b.is_ascii_graphic())
+        && id
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+pub(crate) fn is_safe_gemini_resource(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix)
+        .is_some_and(|seg| is_safe_path_id(seg) && !seg.contains(':'))
 }
 
 fn percent_encode_unreserved(s: &str) -> String {
@@ -1911,15 +2656,15 @@ fn extract_path_and_query(url: &str) -> Option<String> {
         &rest[idx..]
     };
     if path.is_empty()
-        || !path.starts_with("/v1/messages/batches/")
-        || path.contains("//")
-        || path.contains("..")
-        || path.contains('\\')
-        || path
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || path.len() > 2048
+        || path.contains('#')
+        || !path.bytes().all(|b| b.is_ascii_graphic())
     {
         return None;
     }
-    Some(path.to_owned())
+    let path_part = path.split_once('?').map_or(path, |(p, _)| p);
+    let id = path_part
+        .strip_prefix("/v1/messages/batches/")?
+        .strip_suffix("/results")?;
+    is_safe_path_id(id).then(|| path.to_owned())
 }

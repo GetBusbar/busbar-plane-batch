@@ -22,7 +22,7 @@ Prove whether Busbar's frozen 1.6.0 plugin ABI (`kind: plane`, ABI 1) can host a
   - `anthropic`: `api-key` (`x-api-key`)
   - `gemini`: `api-key` (`x-goog-api-key`)
   - `bedrock`: `sigv4` (`service: bedrock`)
-- `D_LEDGER` / `D_LEDGER_SUM`: `input`, `output`, `cache_read`, `cache_write`, `batch_requests`, `per_request`, summed into `tokens`.
+- `D_LEDGER` / `D_LEDGER_SUM`: `input`, `output`, `cache_read`, `cache_write`, `batch_requests`, `per_request` (only `input`, `output`, `cache_read`, and `cache_write` are summed into `tokens`).
 - `D_RETAIN_MAX`: `10_000` terminal batch records.
 - `D_PROJECT_KEY`: `batch_item_count`, `batch_estimated_input_tokens`, `batch_estimated_output_tokens`, `batch_endpoint`, `batch_purpose`, `batch_file_bytes`, `batch_model`.
 - `D_REWRITE_KEY`: `messages` (enables PII redaction hooks to rewrite JSONL prompts via `Plane::rewrite`).

@@ -5,17 +5,28 @@
 //! multipart/form-data parser, JSONL batch validator, deterministic PII screener,
 //! and `RQ_PROJECT` conversation projection/rewrite helpers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use busbar_plugin_sdk::date::{days_from_civil, days_in_month, SECS_PER_DAY};
 use busbar_plugin_sdk::json::{self, Value};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{Limits, PiiMode};
+use crate::settings::{Limits, PiiMode, MAX_RECORD_TTL_SECS};
 use crate::translate::is_safe_path_id;
 
 /// Maximum bytes for a `CONVERSATION` projection emitted under `RQ_PROJECT` (core caps at 4 MiB).
 pub const MAX_PROJECTION_BYTES: usize = 4 * 1024 * 1024 - 4096;
+/// Fixed JSON wrapper byte budget for `{"messages":[...]}` projections.
+const PROJECTION_DOC_OVERHEAD: usize = 16;
+/// Fixed per-slot JSON overhead (`{"role":"","content":""},`) for projection budgets.
+const PROJECTION_SLOT_OVERHEAD: usize = 25;
+/// Default maximum output tokens used when a request omits explicit output caps.
+pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 1024;
+/// Minimum allowed `expires_after[seconds]` / `output_expires_after.seconds` (1 hour).
+pub(crate) const MIN_EXPIRES_AFTER_SECS: u64 = 3600;
 
 /// OpenAI File object (`OpenAIFile` in `openai/openai-openapi`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,10 +184,12 @@ pub struct BatchUsage {
     /// Total input tokens consumed by the batch.
     pub input_tokens: u64,
     /// Detailed breakdown of input tokens.
+    #[serde(default)]
     pub input_tokens_details: InputTokensDetails,
     /// Total output tokens produced by the batch.
     pub output_tokens: u64,
     /// Detailed breakdown of output tokens.
+    #[serde(default)]
     pub output_tokens_details: OutputTokensDetails,
     /// Sum of input and output tokens.
     pub total_tokens: u64,
@@ -247,6 +260,7 @@ pub struct Batch {
     /// Cancellation completion timestamp (Unix seconds).
     pub cancelled_at: Option<u64>,
     /// Per-request progress counts.
+    #[serde(default)]
     pub request_counts: BatchRequestCounts,
     /// Token usage summary (populated when terminal or reported by provider).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +288,7 @@ pub struct ListBatchesResponse {
 
 /// Single OpenAI Batch JSONL input line (`BatchRequestInput`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchInputLine {
     /// Developer-supplied per-request correlation ID (unique within a batch).
     pub custom_id: String,
@@ -440,6 +455,7 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
     let mut file_ct = String::from("application/jsonl");
     let mut file_bytes = None::<Vec<u8>>;
     let mut purpose = None::<String>;
+    let mut expires_after_anchor = None::<String>;
     let mut expires_after_seconds = None::<u64>;
 
     let (_, mut cursor, mut is_closing) = find_boundary_line(body, &delim_pat, 0, true)
@@ -527,6 +543,18 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                 }
                 purpose = Some(p);
             }
+            Some("expires_after[anchor]") => {
+                if expires_after_anchor.is_some() {
+                    return Err(String::from("duplicate `expires_after[anchor]` form field"));
+                }
+                let a = std::str::from_utf8(data)
+                    .map_err(|_| String::from("expires_after[anchor] must be UTF-8"))?
+                    .trim();
+                if a != "created_at" {
+                    return Err(String::from("expires_after[anchor] must be `created_at`"));
+                }
+                expires_after_anchor = Some(a.to_owned());
+            }
             Some("expires_after[seconds]") => {
                 if expires_after_seconds.is_some() {
                     return Err(String::from(
@@ -539,9 +567,9 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
                 let secs = s.parse::<u64>().map_err(|_| {
                     String::from("expires_after[seconds] must be a positive integer")
                 })?;
-                if secs == 0 {
+                if !(MIN_EXPIRES_AFTER_SECS..=MAX_RECORD_TTL_SECS).contains(&secs) {
                     return Err(String::from(
-                        "expires_after[seconds] must be greater than 0",
+                        "expires_after[seconds] must be between 3600 and 2592000",
                     ));
                 }
                 expires_after_seconds = Some(secs);
@@ -553,6 +581,11 @@ pub fn parse_file_upload(content_type: &str, body: &[u8]) -> Result<UploadedFile
         is_closing = closing;
     }
 
+    if expires_after_anchor.is_some() && expires_after_seconds.is_none() {
+        return Err(String::from(
+            "expires_after[anchor] requires expires_after[seconds]",
+        ));
+    }
     let purpose = purpose.ok_or_else(|| String::from("missing required form field `purpose`"))?;
     let content = file_bytes.ok_or_else(|| String::from("missing required form field `file`"))?;
     let filename = filename.unwrap_or_else(|| String::from("batch.jsonl"));
@@ -689,6 +722,504 @@ pub struct BatchJsonlAnalysis {
     pub screened_bytes: Option<Vec<u8>>,
 }
 
+/// Typed error returned by [`analyze_batch_jsonl_typed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JsonlError {
+    /// Raw or redacted JSONL payload exceeded `limits.max_file_bytes`.
+    TooLarge(String),
+    /// Built-in PII screening blocked an item under `PiiMode::Block` or redacted `custom_id` overflow.
+    PiiBlocked(String),
+    /// Structural, JSON, duplicate-key, endpoint, model, count, or token-cap validation failed.
+    Invalid(String),
+}
+
+impl JsonlError {
+    fn into_message(self) -> String {
+        match self {
+            Self::TooLarge(m) | Self::PiiBlocked(m) | Self::Invalid(m) => m,
+        }
+    }
+}
+
+/// Internal result from [`analyze_batch_jsonl_typed`] carrying the retained projection prefix offset.
+pub(crate) struct TypedBatchJsonlAnalysis {
+    pub(crate) analysis: BatchJsonlAnalysis,
+    pub(crate) retained_prefix_end: usize,
+}
+
+enum KeyToken {
+    Literal(String),
+    NumberToken,
+}
+
+struct KeySeed;
+
+impl<'de> DeserializeSeed<'de> for KeySeed {
+    type Value = KeyToken;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<KeyToken, D::Error> {
+        d.deserialize_newtype_struct("busbar::batch::json::Key", KeyVisitor)
+    }
+}
+
+struct KeyVisitor;
+
+impl<'de> Visitor<'de> for KeyVisitor {
+    type Value = KeyToken;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object key")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<KeyToken, D::Error> {
+        LiteralKeySeed.deserialize(d).map(KeyToken::Literal)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<KeyToken, E> {
+        if v == json::NUMBER_TOKEN {
+            Ok(KeyToken::NumberToken)
+        } else {
+            Ok(KeyToken::Literal(v.to_owned()))
+        }
+    }
+}
+
+struct LiteralKeySeed;
+
+impl<'de> DeserializeSeed<'de> for LiteralKeySeed {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+        <String as Deserialize>::deserialize(d)
+    }
+}
+
+struct NoDupValue(Value);
+
+impl<'de> Deserialize<'de> for NoDupValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        NoDupSeed.deserialize(d).map(Self)
+    }
+}
+
+struct NoDupSeed;
+
+impl<'de> DeserializeSeed<'de> for NoDupSeed {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(NoDupVisitor)
+    }
+}
+
+struct NoDupVisitor;
+
+impl<'de> Visitor<'de> for NoDupVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value with unique object keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        NoDupSeed.deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element_seed(NoDupSeed)? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = json::Map::new();
+        match map.next_key_seed(KeySeed)? {
+            None => return Ok(Value::Object(object)),
+            Some(KeyToken::NumberToken) => {
+                let lexeme: String = map.next_value()?;
+                return lexeme
+                    .parse::<json::Number>()
+                    .map(Value::Number)
+                    .map_err(de::Error::custom);
+            }
+            Some(KeyToken::Literal(key)) => {
+                let value = map.next_value_seed(NoDupSeed)?;
+                object.insert(key, value);
+            }
+        }
+        while let Some(key) = map.next_key_seed(LiteralKeySeed)? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
+            let value = map.next_value_seed(NoDupSeed)?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictBatchInputLine {
+    custom_id: String,
+    method: String,
+    url: String,
+    body: NoDupValue,
+}
+
+#[derive(Default)]
+struct StreamingBodyStats {
+    is_object: bool,
+    model: Option<String>,
+    max_completion_tokens: Option<u64>,
+    max_output_tokens: Option<u64>,
+    max_tokens: Option<u64>,
+    n: Option<u64>,
+    pii_findings: u32,
+}
+
+impl StreamingBodyStats {
+    fn record_u64(&mut self, top_key: Option<&str>, v: u64) {
+        match top_key {
+            Some("max_completion_tokens") if v > 0 => self.max_completion_tokens = Some(v),
+            Some("max_output_tokens") if v > 0 => self.max_output_tokens = Some(v),
+            Some("max_tokens") if v > 0 => self.max_tokens = Some(v),
+            Some("n") => self.n = Some(v),
+            _ => {}
+        }
+    }
+
+    fn per_choice_out(&self) -> Option<u64> {
+        self.max_completion_tokens
+            .or(self.max_output_tokens)
+            .or(self.max_tokens)
+    }
+}
+
+struct StreamBodyLineSeed<'a> {
+    screen_pii: bool,
+    stats: &'a mut StreamingBodyStats,
+}
+
+impl<'de> DeserializeSeed<'de> for StreamBodyLineSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(StreamValVisitor {
+            screen_pii: self.screen_pii,
+            stats: self.stats,
+            depth: 0,
+            top_key: None,
+        })
+    }
+}
+
+struct StreamValSeed<'s, 'k> {
+    screen_pii: bool,
+    stats: &'s mut StreamingBodyStats,
+    depth: usize,
+    top_key: Option<&'k str>,
+}
+
+impl<'de> DeserializeSeed<'de> for StreamValSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(StreamValVisitor {
+            screen_pii: self.screen_pii,
+            stats: self.stats,
+            depth: self.depth,
+            top_key: self.top_key,
+        })
+    }
+}
+
+struct StreamValVisitor<'s, 'k> {
+    screen_pii: bool,
+    stats: &'s mut StreamingBodyStats,
+    depth: usize,
+    top_key: Option<&'k str>,
+}
+
+impl<'de> Visitor<'de> for StreamValVisitor<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value with unique object keys")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<(), E> {
+        if self.depth == 1 {
+            self.stats.record_u64(self.top_key, v);
+        }
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<(), E> {
+        if self.depth == 1 && self.top_key == Some("model") {
+            self.stats.model = Some(v.to_owned());
+            return Ok(());
+        }
+        if self.screen_pii {
+            self.stats.pii_findings = self
+                .stats
+                .pii_findings
+                .saturating_add(count_pii_findings(v));
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        StreamValSeed {
+            screen_pii: self.screen_pii,
+            stats: self.stats,
+            depth: self.depth,
+            top_key: self.top_key,
+        }
+        .deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(StreamValSeed {
+                screen_pii: self.screen_pii,
+                stats: &mut *self.stats,
+                depth: self.depth + 1,
+                top_key: None,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = BTreeSet::new();
+        match map.next_key_seed(KeySeed)? {
+            None => {
+                if self.depth == 0 {
+                    self.stats.is_object = true;
+                }
+                return Ok(());
+            }
+            Some(KeyToken::NumberToken) => {
+                let lexeme: String = map.next_value()?;
+                if self.depth == 1 {
+                    if let Ok(v) = lexeme.parse::<u64>() {
+                        self.stats.record_u64(self.top_key, v);
+                    }
+                }
+                return Ok(());
+            }
+            Some(KeyToken::Literal(key)) => {
+                if self.depth == 0 {
+                    self.stats.is_object = true;
+                }
+                if self.screen_pii && !(self.depth == 0 && key == "model") {
+                    self.stats.pii_findings = self
+                        .stats
+                        .pii_findings
+                        .saturating_add(count_pii_findings(&key));
+                }
+                let tk = (self.depth == 0).then_some(key.as_str());
+                map.next_value_seed(StreamValSeed {
+                    screen_pii: self.screen_pii,
+                    stats: &mut *self.stats,
+                    depth: self.depth + 1,
+                    top_key: tk,
+                })?;
+                seen.insert(key);
+            }
+        }
+        while let Some(key) = map.next_key_seed(LiteralKeySeed)? {
+            if seen.contains(&key) {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
+            if self.screen_pii && !(self.depth == 0 && key == "model") {
+                self.stats.pii_findings = self
+                    .stats
+                    .pii_findings
+                    .saturating_add(count_pii_findings(&key));
+            }
+            let tk = (self.depth == 0).then_some(key.as_str());
+            map.next_value_seed(StreamValSeed {
+                screen_pii: self.screen_pii,
+                stats: &mut *self.stats,
+                depth: self.depth + 1,
+                top_key: tk,
+            })?;
+            seen.insert(key);
+        }
+        Ok(())
+    }
+}
+
+struct StreamingBatchInputLine {
+    custom_id: String,
+    method: String,
+    url: String,
+    body: StreamingBodyStats,
+}
+
+fn parse_streaming_batch_line(
+    trimmed: &str,
+    screen_pii: bool,
+) -> Result<StreamingBatchInputLine, String> {
+    if json::exceeds_max_depth(trimmed.as_bytes(), json::MAX_JSON_DEPTH) {
+        return Err(String::from("JSON nesting exceeds maximum depth"));
+    }
+    struct LineSeed {
+        screen_pii: bool,
+    }
+    impl<'de> DeserializeSeed<'de> for LineSeed {
+        type Value = StreamingBatchInputLine;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_map(LineVisitor {
+                screen_pii: self.screen_pii,
+            })
+        }
+    }
+    struct LineVisitor {
+        screen_pii: bool,
+    }
+    impl<'de> Visitor<'de> for LineVisitor {
+        type Value = StreamingBatchInputLine;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a batch JSONL input object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut custom_id = None::<String>;
+            let mut method = None::<String>;
+            let mut url = None::<String>;
+            let mut body = None::<StreamingBodyStats>;
+            while let Some(key) = map.next_key_seed(LiteralKeySeed)? {
+                match key.as_str() {
+                    "custom_id" => {
+                        if custom_id.is_some() {
+                            return Err(de::Error::duplicate_field("custom_id"));
+                        }
+                        custom_id = Some(map.next_value()?);
+                    }
+                    "method" => {
+                        if method.is_some() {
+                            return Err(de::Error::duplicate_field("method"));
+                        }
+                        method = Some(map.next_value()?);
+                    }
+                    "url" => {
+                        if url.is_some() {
+                            return Err(de::Error::duplicate_field("url"));
+                        }
+                        url = Some(map.next_value()?);
+                    }
+                    "body" => {
+                        if body.is_some() {
+                            return Err(de::Error::duplicate_field("body"));
+                        }
+                        let mut stats = StreamingBodyStats::default();
+                        map.next_value_seed(StreamBodyLineSeed {
+                            screen_pii: self.screen_pii,
+                            stats: &mut stats,
+                        })?;
+                        body = Some(stats);
+                    }
+                    other => {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        return Err(de::Error::unknown_field(
+                            other,
+                            &["custom_id", "method", "url", "body"],
+                        ));
+                    }
+                }
+            }
+            Ok(StreamingBatchInputLine {
+                custom_id: custom_id.ok_or_else(|| de::Error::missing_field("custom_id"))?,
+                method: method.ok_or_else(|| de::Error::missing_field("method"))?,
+                url: url.ok_or_else(|| de::Error::missing_field("url"))?,
+                body: body.ok_or_else(|| de::Error::missing_field("body"))?,
+            })
+        }
+    }
+
+    let mut de = json::Deserializer::from_str(trimmed);
+    de.disable_recursion_limit();
+    let line = LineSeed { screen_pii }
+        .deserialize(&mut de)
+        .map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(line)
+}
+
+/// Read the first positive output-token cap (`max_completion_tokens`, `max_output_tokens`, `max_tokens`).
+pub(crate) fn read_max_output_tokens(body: &Value) -> Option<u64> {
+    body.get("max_completion_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            body.get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+        })
+        .or_else(|| {
+            body.get("max_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+        })
+}
+
 /// Validate, analyze, and optionally PII-screen a `purpose=batch` JSONL payload, retaining all
 /// parsed items in memory.
 pub fn analyze_batch_jsonl(raw: &[u8], limits: &Limits) -> Result<BatchJsonlAnalysis, String> {
@@ -702,15 +1233,31 @@ pub fn analyze_batch_jsonl_opts(
     limits: &Limits,
     retain_items: bool,
 ) -> Result<BatchJsonlAnalysis, String> {
+    analyze_batch_jsonl_typed(raw, limits, retain_items)
+        .map(|res| res.analysis)
+        .map_err(JsonlError::into_message)
+}
+
+/// Typed internal variant of [`analyze_batch_jsonl_opts`] returning [`JsonlError`] and the
+/// byte offset of the retained `RQ_PROJECT` prefix.
+pub(crate) fn analyze_batch_jsonl_typed(
+    raw: &[u8],
+    limits: &Limits,
+    retain_items: bool,
+) -> Result<TypedBatchJsonlAnalysis, JsonlError> {
     if raw.len() > limits.max_file_bytes {
-        return Err(format!(
+        return Err(JsonlError::TooLarge(format!(
             "batch input file exceeds max_file_bytes ({} > {})",
             raw.len(),
             limits.max_file_bytes
-        ));
+        )));
     }
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| String::from("batch input file must be valid UTF-8 JSONL"))?;
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        JsonlError::Invalid(String::from("batch input file must be valid UTF-8 JSONL"))
+    })?;
+
+    let use_dom = retain_items || limits.pii_screening_mode == PiiMode::Redact;
+    let screen_pii = limits.pii_screening_mode != PiiMode::Off;
 
     let mut items = Vec::new();
     let mut item_count = 0u64;
@@ -721,6 +1268,9 @@ pub fn analyze_batch_jsonl_opts(
     let mut estimated_output_tokens = 0u64;
     let mut pii_findings = 0u32;
     let mut redacted_buf = None::<Vec<u8>>;
+    let mut retain_open = retain_items;
+    let mut retain_proj_bytes = PROJECTION_DOC_OVERHEAD;
+    let mut retained_prefix_end = 0usize;
     let mut byte_offset = 0usize;
 
     for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
@@ -729,177 +1279,313 @@ pub fn analyze_batch_jsonl_opts(
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             if let Some(buf) = redacted_buf.as_mut() {
+                if buf.len().saturating_add(raw_line.len()) > limits.max_file_bytes {
+                    return Err(JsonlError::TooLarge(format!(
+                        "redacted batch input file exceeds max_file_bytes (>{})",
+                        limits.max_file_bytes
+                    )));
+                }
                 buf.extend_from_slice(raw_line.as_bytes());
             }
             continue;
         }
         let line_no = idx + 1;
         if item_count >= limits.max_requests_per_batch as u64 {
-            return Err(format!(
+            return Err(JsonlError::Invalid(format!(
                 "batch file exceeds max_requests_per_batch ({})",
                 limits.max_requests_per_batch
-            ));
+            )));
         }
-
-        let mut parsed: BatchInputLine = json::parse_str(trimmed)
-            .map_err(|e| format!("invalid JSONL item on line {line_no}: {e}"))?;
-
-        if parsed.custom_id.trim().is_empty() || parsed.custom_id.len() > 256 {
-            return Err(format!(
-                "line {line_no}: custom_id must be 1..=256 non-empty characters"
-            ));
-        }
-        if !seen_ids.insert(parsed.custom_id.clone()) {
-            return Err(format!(
-                "line {line_no}: duplicate custom_id `{}`",
-                parsed.custom_id
-            ));
-        }
-        if parsed.method != "POST" {
-            return Err(format!(
-                "line {line_no}: unsupported method `{}`, expected `POST`",
-                parsed.method
-            ));
-        }
-        if !limits.allowed_endpoints.iter().any(|e| e == &parsed.url) {
-            return Err(format!(
-                "line {line_no}: endpoint `{}` is not in allowed_endpoints",
-                parsed.url
-            ));
-        }
-        match &common_endpoint {
-            None => common_endpoint = Some(parsed.url.clone()),
-            Some(ep) if ep != &parsed.url => {
-                return Err(format!(
-                    "line {line_no}: mixed batch endpoints (`{ep}` vs `{}`)",
-                    parsed.url
-                ));
-            }
-            Some(_) => {}
-        }
-
-        if !parsed.body.is_object() {
-            return Err(format!("line {line_no}: `body` must be a JSON object"));
-        }
-        let Some(model) = parsed.body.get("model").and_then(Value::as_str) else {
-            return Err(format!("line {line_no}: `body.model` must be a string"));
-        };
-        let model_seg = model.strip_prefix("models/").unwrap_or(model);
-        if model.is_empty() || model.len() > 256 || !is_safe_path_id(model_seg) {
-            return Err(format!("line {line_no}: invalid `body.model` identifier"));
-        }
-        match &primary_model {
-            None => primary_model = Some(model.to_owned()),
-            Some(pm) if pm != model => {
-                return Err(format!(
-                    "line {line_no}: mixed batch models (`{pm}` vs `{model}`)"
-                ));
-            }
-            Some(_) => {}
-        }
-
-        let found = match limits.pii_screening_mode {
-            PiiMode::Off => 0u32,
-            PiiMode::Audit => count_body_pii(&parsed.body),
-            PiiMode::Block => {
-                let n = count_body_pii(&parsed.body);
-                if n > 0 {
-                    return Err(format!(
-                        "PII screening blocked batch item on line {line_no} ({n} finding(s))"
-                    ));
-                }
-                0
-            }
-            PiiMode::Redact => {
-                let n = redact_body_pii(&mut parsed.body);
-                if n > 0 {
-                    let buf = redacted_buf.get_or_insert_with(|| {
-                        let mut b = Vec::with_capacity(raw.len());
-                        b.extend_from_slice(&raw[..line_start]);
-                        b
-                    });
-                    let encoded = json::to_vec(&parsed)
-                        .map_err(|_| String::from("failed to serialize redacted batch item"))?;
-                    buf.extend_from_slice(&encoded);
-                    buf.push(b'\n');
-                } else if let Some(buf) = redacted_buf.as_mut() {
-                    buf.extend_from_slice(raw_line.as_bytes());
-                }
-                n
-            }
-        };
-        pii_findings = pii_findings.saturating_add(found);
 
         let in_est = ((trimmed.len() as u64) / 4).max(1);
-        let per_choice_out = parsed
-            .body
-            .get("max_completion_tokens")
-            .and_then(Value::as_u64)
-            .filter(|&v| v > 0)
-            .or_else(|| {
-                parsed
-                    .body
-                    .get("max_output_tokens")
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0)
-            })
-            .or_else(|| {
-                parsed
-                    .body
-                    .get("max_tokens")
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0)
-            })
-            .unwrap_or(512);
-        let n_choices = parsed
-            .body
-            .get("n")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .clamp(1, 128);
+        let (found, per_choice_out, n_choices) = if !use_dom {
+            let parsed = parse_streaming_batch_line(trimmed, screen_pii).map_err(|e| {
+                JsonlError::Invalid(format!("invalid JSONL item on line {line_no}: {e}"))
+            })?;
+
+            if parsed.custom_id.trim().is_empty() || parsed.custom_id.len() > 256 {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: custom_id must be 1..=256 non-empty characters"
+                )));
+            }
+            if !seen_ids.insert(parsed.custom_id.clone()) {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: duplicate custom_id `{}`",
+                    parsed.custom_id
+                )));
+            }
+            if parsed.method != "POST" {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: unsupported method `{}`, expected `POST`",
+                    parsed.method
+                )));
+            }
+            if !limits.allowed_endpoints.iter().any(|e| e == &parsed.url) {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: endpoint `{}` is not in allowed_endpoints",
+                    parsed.url
+                )));
+            }
+            match &common_endpoint {
+                None => common_endpoint = Some(parsed.url),
+                Some(ep) if ep != &parsed.url => {
+                    return Err(JsonlError::Invalid(format!(
+                        "line {line_no}: mixed batch endpoints (`{ep}` vs `{}`)",
+                        parsed.url
+                    )));
+                }
+                Some(_) => {}
+            }
+            if !parsed.body.is_object {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: `body` must be a JSON object"
+                )));
+            }
+            let Some(model) = parsed.body.model.as_deref() else {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: `body.model` must be a string"
+                )));
+            };
+            let model_seg = model.strip_prefix("models/").unwrap_or(model);
+            if model.is_empty() || model.len() > 256 || !is_safe_path_id(model_seg) {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: invalid `body.model` identifier"
+                )));
+            }
+            match &primary_model {
+                None => primary_model = Some(model.to_owned()),
+                Some(pm) if pm != model => {
+                    return Err(JsonlError::Invalid(format!(
+                        "line {line_no}: mixed batch models (`{pm}` vs `{model}`)"
+                    )));
+                }
+                Some(_) => {}
+            }
+            let cid_pii = if screen_pii {
+                count_pii_findings(&parsed.custom_id)
+            } else {
+                0
+            };
+            let total_found = parsed.body.pii_findings.saturating_add(cid_pii);
+            if limits.pii_screening_mode == PiiMode::Block && total_found > 0 {
+                return Err(JsonlError::PiiBlocked(format!(
+                    "PII screening blocked batch item on line {line_no} ({total_found} finding(s))"
+                )));
+            }
+            let out_cap = parsed
+                .body
+                .per_choice_out()
+                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+            let n = parsed.body.n.unwrap_or(1).clamp(1, 128);
+            (total_found, out_cap, n)
+        } else {
+            let strict: StrictBatchInputLine = json::parse_str(trimmed).map_err(|e| {
+                JsonlError::Invalid(format!("invalid JSONL item on line {line_no}: {e}"))
+            })?;
+            let mut parsed = BatchInputLine {
+                custom_id: strict.custom_id,
+                method: strict.method,
+                url: strict.url,
+                body: strict.body.0,
+            };
+
+            if parsed.custom_id.trim().is_empty() || parsed.custom_id.len() > 256 {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: custom_id must be 1..=256 non-empty characters"
+                )));
+            }
+            if parsed.method != "POST" {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: unsupported method `{}`, expected `POST`",
+                    parsed.method
+                )));
+            }
+            if !limits.allowed_endpoints.iter().any(|e| e == &parsed.url) {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: endpoint `{}` is not in allowed_endpoints",
+                    parsed.url
+                )));
+            }
+            match &common_endpoint {
+                None => common_endpoint = Some(parsed.url.clone()),
+                Some(ep) if ep != &parsed.url => {
+                    return Err(JsonlError::Invalid(format!(
+                        "line {line_no}: mixed batch endpoints (`{ep}` vs `{}`)",
+                        parsed.url
+                    )));
+                }
+                Some(_) => {}
+            }
+            if !parsed.body.is_object() {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: `body` must be a JSON object"
+                )));
+            }
+            let Some(model) = parsed.body.get("model").and_then(Value::as_str) else {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: `body.model` must be a string"
+                )));
+            };
+            let model_seg = model.strip_prefix("models/").unwrap_or(model);
+            if model.is_empty() || model.len() > 256 || !is_safe_path_id(model_seg) {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: invalid `body.model` identifier"
+                )));
+            }
+            match &primary_model {
+                None => primary_model = Some(model.to_owned()),
+                Some(pm) if pm != model => {
+                    return Err(JsonlError::Invalid(format!(
+                        "line {line_no}: mixed batch models (`{pm}` vs `{model}`)"
+                    )));
+                }
+                Some(_) => {}
+            }
+
+            let found = match limits.pii_screening_mode {
+                PiiMode::Off => 0u32,
+                PiiMode::Audit => count_pii_findings(&parsed.custom_id)
+                    .saturating_add(count_body_pii(&parsed.body)),
+                PiiMode::Block => {
+                    let n = count_pii_findings(&parsed.custom_id)
+                        .saturating_add(count_body_pii(&parsed.body));
+                    if n > 0 {
+                        return Err(JsonlError::PiiBlocked(format!(
+                            "PII screening blocked batch item on line {line_no} ({n} finding(s))"
+                        )));
+                    }
+                    0
+                }
+                PiiMode::Redact => {
+                    let mut n = 0u32;
+                    if let Some((redacted_id, cid_n)) = redact_pii_text_if_needed(&parsed.custom_id)
+                    {
+                        if redacted_id.len() > 256 {
+                            return Err(JsonlError::PiiBlocked(format!(
+                                "line {line_no}: redacted custom_id exceeds 256 bytes"
+                            )));
+                        }
+                        parsed.custom_id = redacted_id;
+                        n = n.saturating_add(cid_n);
+                    }
+                    n = n.saturating_add(redact_body_pii(&mut parsed.body));
+                    if n > 0 {
+                        let buf = redacted_buf.get_or_insert_with(|| {
+                            let mut b = Vec::with_capacity(raw.len());
+                            b.extend_from_slice(&raw[..line_start]);
+                            b
+                        });
+                        let encoded = json::to_vec(&parsed).map_err(|_| {
+                            JsonlError::Invalid(String::from(
+                                "failed to serialize redacted batch item",
+                            ))
+                        })?;
+                        if buf.len().saturating_add(encoded.len()).saturating_add(1)
+                            > limits.max_file_bytes
+                        {
+                            return Err(JsonlError::TooLarge(format!(
+                                "redacted batch input file exceeds max_file_bytes ({} > {})",
+                                buf.len().saturating_add(encoded.len()).saturating_add(1),
+                                limits.max_file_bytes
+                            )));
+                        }
+                        buf.extend_from_slice(&encoded);
+                        buf.push(b'\n');
+                    } else if let Some(buf) = redacted_buf.as_mut() {
+                        if buf.len().saturating_add(raw_line.len()) > limits.max_file_bytes {
+                            return Err(JsonlError::TooLarge(format!(
+                                "redacted batch input file exceeds max_file_bytes (>{})",
+                                limits.max_file_bytes
+                            )));
+                        }
+                        buf.extend_from_slice(raw_line.as_bytes());
+                    }
+                    n
+                }
+            };
+
+            if !seen_ids.insert(parsed.custom_id.clone()) {
+                return Err(JsonlError::Invalid(format!(
+                    "line {line_no}: duplicate custom_id `{}`",
+                    parsed.custom_id
+                )));
+            }
+
+            let out_cap = read_max_output_tokens(&parsed.body).unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+            let n = parsed
+                .body
+                .get("n")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 128);
+
+            if retain_open {
+                let mut item_bytes = 0usize;
+                let (_, exhausted) = walk_item_projection_slots(&parsed, &mut |role, content| {
+                    let add = PROJECTION_SLOT_OVERHEAD
+                        .saturating_add(json_escaped_str_len(role))
+                        .saturating_add(json_escaped_str_len(&content));
+                    if retain_proj_bytes
+                        .saturating_add(item_bytes)
+                        .saturating_add(add)
+                        > MAX_PROJECTION_BYTES
+                    {
+                        return false;
+                    }
+                    item_bytes = item_bytes.saturating_add(add);
+                    true
+                });
+                if exhausted {
+                    retain_open = false;
+                } else {
+                    retain_proj_bytes = retain_proj_bytes.saturating_add(item_bytes);
+                    items.push(parsed);
+                    retained_prefix_end = redacted_buf.as_ref().map_or(byte_offset, Vec::len);
+                }
+            }
+
+            (found, out_cap, n)
+        };
+
+        pii_findings = pii_findings.saturating_add(found);
         let out_est = per_choice_out.saturating_mul(n_choices);
         estimated_input_tokens = estimated_input_tokens.saturating_add(in_est);
         estimated_output_tokens = estimated_output_tokens.saturating_add(out_est);
-
         item_count = item_count.saturating_add(1);
-        if retain_items {
-            items.push(parsed);
-        }
     }
 
     if item_count == 0 {
-        return Err(String::from("batch JSONL file contains zero requests"));
+        return Err(JsonlError::Invalid(String::from(
+            "batch JSONL file contains zero requests",
+        )));
     }
 
     if limits.max_estimated_tokens_per_batch > 0 {
         let total_est = estimated_input_tokens.saturating_add(estimated_output_tokens);
         if total_est > limits.max_estimated_tokens_per_batch {
-            return Err(format!(
+            return Err(JsonlError::Invalid(format!(
                 "estimated batch tokens ({total_est}) exceed max_estimated_tokens_per_batch ({})",
                 limits.max_estimated_tokens_per_batch
-            ));
+            )));
         }
     }
 
-    if let Some(buf) = redacted_buf.as_ref() {
-        if buf.len() > limits.max_file_bytes {
-            return Err(format!(
-                "redacted batch input file exceeds max_file_bytes ({} > {})",
-                buf.len(),
-                limits.max_file_bytes
-            ));
-        }
+    if retain_open {
+        retained_prefix_end = redacted_buf.as_ref().map_or(raw.len(), Vec::len);
     }
 
-    Ok(BatchJsonlAnalysis {
-        items,
-        item_count,
-        primary_model,
-        endpoint: common_endpoint,
-        estimated_input_tokens,
-        estimated_output_tokens,
-        pii_findings,
-        screened_bytes: redacted_buf,
+    Ok(TypedBatchJsonlAnalysis {
+        analysis: BatchJsonlAnalysis {
+            items,
+            item_count,
+            primary_model,
+            endpoint: common_endpoint,
+            estimated_input_tokens,
+            estimated_output_tokens,
+            pii_findings,
+            screened_bytes: redacted_buf,
+        },
+        retained_prefix_end,
     })
 }
 
@@ -920,16 +1606,16 @@ fn has_tool_call_fields(obj: &json::Map) -> bool {
         || obj.get("function_call").is_some_and(|v| !v.is_null())
 }
 
-fn walk_item_projection_slots(
-    item: &BatchInputLine,
-    emit: &mut impl FnMut(&str, String) -> bool,
+fn walk_item_projection_slots<'a>(
+    item: &'a BatchInputLine,
+    emit: &mut impl FnMut(&'a str, Cow<'a, str>) -> bool,
 ) -> (bool, bool) {
     let mut complete = true;
     let mut exhausted = false;
 
     if let Some(inst) = item.body.get("instructions") {
         if let Some(s) = inst.as_str() {
-            if !emit("system", s.to_owned()) {
+            if !emit("system", Cow::Borrowed(s)) {
                 return (false, true);
             }
         } else if !inst.is_null() {
@@ -967,13 +1653,13 @@ fn walk_item_projection_slots(
 
     if let Some(input) = item.body.get("input") {
         if let Some(s) = input.as_str() {
-            if !emit("user", s.to_owned()) {
+            if !emit("user", Cow::Borrowed(s)) {
                 return (false, true);
             }
         } else if let Some(arr) = input.as_array() {
             for el in arr {
                 if let Some(s) = el.as_str() {
-                    if !emit("user", s.to_owned()) {
+                    if !emit("user", Cow::Borrowed(s)) {
                         exhausted = true;
                         break;
                     }
@@ -1008,13 +1694,13 @@ fn walk_item_projection_slots(
 
     if let Some(prompt) = item.body.get("prompt") {
         if let Some(s) = prompt.as_str() {
-            if !emit("user", s.to_owned()) {
+            if !emit("user", Cow::Borrowed(s)) {
                 return (false, true);
             }
         } else if let Some(arr) = prompt.as_array() {
             for el in arr {
                 if let Some(s) = el.as_str() {
-                    if !emit("user", s.to_owned()) {
+                    if !emit("user", Cow::Borrowed(s)) {
                         exhausted = true;
                         break;
                     }
@@ -1038,32 +1724,29 @@ fn walk_item_projection_slots(
 #[must_use]
 pub fn build_conversation_projection(items: &[BatchInputLine]) -> (Vec<u8>, bool) {
     #[derive(Serialize)]
-    struct ProjMsg {
-        role: String,
-        content: String,
+    struct ProjMsg<'a> {
+        role: &'a str,
+        content: Cow<'a, str>,
     }
     #[derive(Serialize)]
-    struct ProjDoc {
-        messages: Vec<ProjMsg>,
+    struct ProjDoc<'a> {
+        messages: Vec<ProjMsg<'a>>,
     }
 
     let mut msgs = Vec::new();
-    let mut approx_bytes = 16usize;
+    let mut approx_bytes = PROJECTION_DOC_OVERHEAD;
     let mut complete = true;
 
     for item in items {
         let (item_complete, exhausted) = walk_item_projection_slots(item, &mut |role, content| {
-            let add = 25usize
+            let add = PROJECTION_SLOT_OVERHEAD
                 .saturating_add(json_escaped_str_len(role))
                 .saturating_add(json_escaped_str_len(&content));
             if approx_bytes.saturating_add(add) > MAX_PROJECTION_BYTES {
                 return false;
             }
             approx_bytes = approx_bytes.saturating_add(add);
-            msgs.push(ProjMsg {
-                role: role.to_owned(),
-                content,
-            });
+            msgs.push(ProjMsg { role, content });
             true
         });
         if !item_complete {
@@ -1083,14 +1766,13 @@ pub fn build_conversation_projection(items: &[BatchInputLine]) -> (Vec<u8>, bool
     (bytes, complete)
 }
 
-fn projected_slot_count(items: &[BatchInputLine]) -> (usize, bool) {
+fn projected_slot_count(items: &[BatchInputLine]) -> usize {
     let mut count = 0usize;
-    let mut approx_bytes = 16usize;
-    let mut truncated = false;
+    let mut approx_bytes = PROJECTION_DOC_OVERHEAD;
 
     for item in items {
         let (_, exhausted) = walk_item_projection_slots(item, &mut |role, content| {
-            let add = 25usize
+            let add = PROJECTION_SLOT_OVERHEAD
                 .saturating_add(json_escaped_str_len(role))
                 .saturating_add(json_escaped_str_len(&content));
             if approx_bytes.saturating_add(add) > MAX_PROJECTION_BYTES {
@@ -1101,12 +1783,11 @@ fn projected_slot_count(items: &[BatchInputLine]) -> (usize, bool) {
             true
         });
         if exhausted {
-            truncated = true;
             break;
         }
     }
 
-    (count, truncated)
+    count
 }
 
 fn apply_text_to_content_field(val: &mut Value, key: &str, new_text: &str) {
@@ -1149,7 +1830,7 @@ pub fn apply_conversation_rewrite(
 
     let doc: RewriteDoc =
         json::parse(rewrite_json).map_err(|_| String::from("invalid rewrite conversation JSON"))?;
-    let (expected_slots, _truncated) = projected_slot_count(items);
+    let expected_slots = projected_slot_count(items);
     if doc.messages.len() != expected_slots {
         return Err(format!(
             "rewrite message count mismatch: expected {expected_slots}, got {}",
@@ -1246,18 +1927,18 @@ pub fn apply_conversation_rewrite(
 /// Extract plain text from a message content field (string or content-part array).
 #[must_use]
 pub fn extract_message_text(val: Option<&Value>) -> String {
-    extract_message_text_checked(val).0
+    extract_message_text_checked(val).0.into_owned()
 }
 
-fn extract_message_text_checked(val: Option<&Value>) -> (String, bool) {
+fn extract_message_text_checked(val: Option<&Value>) -> (Cow<'_, str>, bool) {
     let Some(v) = val else {
-        return (String::new(), true);
+        return (Cow::Borrowed(""), true);
     };
     if v.is_null() {
-        return (String::new(), true);
+        return (Cow::Borrowed(""), true);
     }
     if let Some(s) = v.as_str() {
-        return (s.to_owned(), true);
+        return (Cow::Borrowed(s), true);
     }
     if let Some(arr) = v.as_array() {
         let mut out = String::new();
@@ -1288,9 +1969,9 @@ fn extract_message_text_checked(val: Option<&Value>) -> (String, bool) {
                 all_text = false;
             }
         }
-        return (out, all_text);
+        return (Cow::Owned(out), all_text);
     }
-    (String::new(), false)
+    (Cow::Borrowed(""), false)
 }
 
 /// Screen `CreateBatchRequest.metadata` keys and values under `mode`.
@@ -1321,12 +2002,9 @@ pub(crate) fn screen_metadata_pii(
             if !any_key_pii {
                 let mut total = 0u32;
                 for v in meta.values_mut() {
-                    if count_pii_findings(v) > 0 {
-                        let (redacted, n) = redact_pii_text(v);
-                        if n > 0 {
-                            *v = redacted;
-                            total = total.saturating_add(n);
-                        }
+                    if let Some((redacted, n)) = redact_pii_text_if_needed(v) {
+                        *v = redacted;
+                        total = total.saturating_add(n);
                     }
                 }
                 return Ok(total);
@@ -1334,16 +2012,8 @@ pub(crate) fn screen_metadata_pii(
             let old = std::mem::take(meta);
             let mut total = 0u32;
             for (k, v) in old {
-                let (new_k, kn) = if count_pii_findings(&k) > 0 {
-                    redact_pii_text(&k)
-                } else {
-                    (k, 0)
-                };
-                let (new_v, vn) = if count_pii_findings(&v) > 0 {
-                    redact_pii_text(&v)
-                } else {
-                    (v, 0)
-                };
+                let (new_k, kn) = redact_pii_text_if_needed(&k).unwrap_or((k, 0));
+                let (new_v, vn) = redact_pii_text_if_needed(&v).unwrap_or((v, 0));
                 total = total.saturating_add(kn).saturating_add(vn);
                 meta.insert(new_k, new_v);
             }
@@ -1409,11 +2079,7 @@ fn redact_object_pii(obj: &mut json::Map, skip_model_str: bool) -> u32 {
             obj.insert(k, v);
             continue;
         }
-        let (new_k, kn) = if count_pii_findings(&k) > 0 {
-            redact_pii_text(&k)
-        } else {
-            (k, 0)
-        };
+        let (new_k, kn) = redact_pii_text_if_needed(&k).unwrap_or((k, 0));
         total = total.saturating_add(kn);
         total = total.saturating_add(redact_value_pii(&mut v));
         obj.insert(new_k, v);
@@ -1424,14 +2090,11 @@ fn redact_object_pii(obj: &mut json::Map, skip_model_str: bool) -> u32 {
 fn redact_value_pii(val: &mut Value) -> u32 {
     match val {
         Value::String(s) => {
-            if count_pii_findings(s) == 0 {
-                return 0;
-            }
-            let (redacted, n) = redact_pii_text(s);
-            if n > 0 {
+            if let Some((redacted, n)) = redact_pii_text_if_needed(s) {
                 *s = redacted;
+                return n;
             }
-            n
+            0
         }
         Value::Array(arr) => arr
             .iter_mut()
@@ -1443,7 +2106,7 @@ fn redact_value_pii(val: &mut Value) -> u32 {
 
 /// Zero-allocation scanner returning the number of PII findings in `text`.
 #[must_use]
-fn count_pii_findings(text: &str) -> u32 {
+pub(crate) fn count_pii_findings(text: &str) -> u32 {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut findings = 0u32;
@@ -1465,30 +2128,37 @@ fn count_pii_findings(text: &str) -> u32 {
     findings
 }
 
-/// Redact deterministic PII patterns in `text`.
-/// Returns `(redacted_text, finding_count)`.
+/// Single-pass deterministic PII redactor. Returns `None` without allocating when no PII matches.
 #[must_use]
-fn redact_pii_text(text: &str) -> (String, u32) {
+pub(crate) fn redact_pii_text_if_needed(text: &str) -> Option<(String, u32)> {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
+    let mut last_copy = 0usize;
     let mut findings = 0u32;
+    let mut out = None::<String>;
 
     while i < bytes.len() {
         if let Some((tag, end)) = next_pii_match(bytes, i) {
-            out.push_str(tag);
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_copy..i]);
+            buf.push_str(tag);
+            last_copy = end;
             i = end;
             findings = findings.saturating_add(1);
             continue;
         }
-
-        // Advance one UTF-8 character safely.
-        let ch = text[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+        if bytes[i] < 0x80 {
+            i += 1;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
     }
 
-    (out, findings)
+    out.map(|mut buf| {
+        buf.push_str(&text[last_copy..]);
+        (buf, findings)
+    })
 }
 
 fn next_pii_match(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
@@ -1575,7 +2245,6 @@ fn match_email_at(b: &[u8], start: usize) -> Option<usize> {
     if i == start || i >= b.len() || b[i] != b'@' {
         return None;
     }
-    let at = i;
     i += 1;
     let dom_start = i;
     while i < b.len() && is_email_domain(b[i]) {
@@ -1595,9 +2264,6 @@ fn match_email_at(b: &[u8], start: usize) -> Option<usize> {
     }
     let tld = &trimmed_domain[dot + 1..];
     if !tld.iter().all(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    if at - start < 1 {
         return None;
     }
     Some(dom_start + trimmed_domain.len())
@@ -1772,35 +2438,49 @@ fn find_boundary_line(
     from: usize,
     is_first: bool,
 ) -> Option<(usize, usize, bool)> {
-    let mut pos = from;
-    while pos < body.len() {
-        let rel = pattern.find(&body[pos..])?;
-        let cand = pos + rel;
-        let preceded_ok = if cand == 0 {
-            is_first
+    let needle = pattern.needle;
+    if needle.len() > body.len().saturating_sub(from) {
+        return None;
+    }
+    let mut hi = from;
+    let mut ni = 0usize;
+    while hi < body.len() {
+        if body[hi] == needle[ni] {
+            hi += 1;
+            ni += 1;
+            if ni == needle.len() {
+                let cand = hi - ni;
+                let preceded_ok = if cand == 0 {
+                    is_first
+                } else {
+                    body[cand - 1] == b'\n'
+                };
+                if preceded_ok {
+                    let mut after = hi;
+                    let is_closing = body.get(after..after + 2) == Some(b"--");
+                    if is_closing {
+                        after += 2;
+                    }
+                    while body.get(after).is_some_and(|&b| b == b' ' || b == b'\t') {
+                        after += 1;
+                    }
+                    if body.get(after..after + 2) == Some(b"\r\n") {
+                        return Some((cand, after + 2, is_closing));
+                    }
+                    if body.get(after) == Some(&b'\n') {
+                        return Some((cand, after + 1, is_closing));
+                    }
+                    if is_closing && after == body.len() {
+                        return Some((cand, after, true));
+                    }
+                }
+                ni = usize::from(pattern.lps[ni - 1]);
+            }
+        } else if ni != 0 {
+            ni = usize::from(pattern.lps[ni - 1]);
         } else {
-            body[cand - 1] == b'\n'
-        };
-        if preceded_ok {
-            let mut after = cand + pattern.needle.len();
-            let is_closing = body.get(after..after + 2) == Some(b"--");
-            if is_closing {
-                after += 2;
-            }
-            while body.get(after).is_some_and(|&b| b == b' ' || b == b'\t') {
-                after += 1;
-            }
-            if body.get(after..after + 2) == Some(b"\r\n") {
-                return Some((cand, after + 2, is_closing));
-            }
-            if body.get(after) == Some(&b'\n') {
-                return Some((cand, after + 1, is_closing));
-            }
-            if is_closing && after == body.len() {
-                return Some((cand, after, true));
-            }
+            hi += 1;
         }
-        pos = cand + 1;
     }
     None
 }
