@@ -212,4 +212,56 @@ fn all_emitted_openai_file_and_batch_payloads_conform_to_official_openapi_schema
     assert!(error_schema
         .validate(br#"{"error":{"message":"missing type and code"}}"#)
         .is_err());
+
+    // Round 1 regressions: Anthropic cache_read included in total input_tokens,
+    // Gemini BATCH_STATE_SUCCEEDED + usageMetadata, Bedrock record counts, and
+    // Anthropic partially-cancelled batches all validate against OpenAI Batch schema.
+    let cached_anth = concat!(
+        r#"{"custom_id":"req-c","result":{"type":"succeeded","message":{"id":"msg_c","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"Cached."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"cache_read_input_tokens":40,"output_tokens":5}}}}"#,
+        "\n"
+    );
+    let (ok_c, _, usage_c) =
+        translate_anthropic_results_jsonl(cached_anth.as_bytes(), "claude-sonnet-4-20250514")
+            .expect("translate cached results");
+    assert_eq!(usage_c.input_tokens, 50);
+    assert_eq!(usage_c.input_tokens_details.cached_tokens, 40);
+    assert_eq!(usage_c.total_tokens, 55);
+    for line in std::str::from_utf8(&ok_c).expect("utf8").lines() {
+        output_line_schema
+            .validate(line.as_bytes())
+            .expect("cached Anthropic output line must match BatchRequestOutput");
+    }
+
+    for (proto, raw) in [
+        (
+            "anthropic",
+            &br#"{"id":"msgbatch_pc","processing_status":"ended","request_counts":{"processing":0,"succeeded":1,"errored":0,"canceled":2,"expired":0},"created_at":"2026-12-28T00:00:00Z","cancel_initiated_at":"2026-12-28T00:10:00Z","ended_at":"2026-12-28T00:20:00Z"}"#[..],
+        ),
+        (
+            "gemini",
+            &br#"{"name":"batches/gem2","metadata":{"state":"BATCH_STATE_SUCCEEDED","createTime":"2026-12-28T00:00:00Z","endTime":"2026-12-28T01:00:00Z","batchStats":{"requestCount":"2","successfulRequestCount":"2","failedRequestCount":"0"}},"response":{"responsesFile":"files/gem_out_2"},"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":10,"cachedContentTokenCount":5,"totalTokenCount":30}}"#[..],
+        ),
+        (
+            "bedrock",
+            &br#"{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/y","status":"PartiallyCompleted","modelId":"anthropic.claude-3-5-sonnet-20241022-v2:0","totalRecordCount":4,"successRecordCount":3,"errorRecordCount":1,"submitTime":"2026-12-28T00:00:00Z","endTime":"2026-12-28T01:30:00Z"}"#[..],
+        ),
+    ] {
+        let tr = translate_batch_response(
+            proto,
+            &BatchResponseCtx {
+                busbar_batch_id: "batch_xprov_r1",
+                input_file_id: "file-1",
+                endpoint: "/v1/chat/completions",
+                model: Some("test-model"),
+                completion_window: "24h",
+                metadata: None,
+                now_s: 1767000000,
+            },
+            raw,
+        )
+        .unwrap_or_else(|e| panic!("translate {proto}: {e}"));
+        batch_schema
+            .validate(&json::to_vec(&tr.batch).expect("json"))
+            .unwrap_or_else(|e| panic!("translated {proto} Batch failed OpenAPI schema: {e}"));
+    }
 }
