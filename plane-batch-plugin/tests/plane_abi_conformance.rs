@@ -9550,3 +9550,537 @@ fn r4_cov_f62_wire_jsonl_multipart_pii_prompt_list_and_rfc3339_boundaries() {
     assert!(parse_rfc3339_to_unix("1969-12-31T23:59:59Z").is_none());
     assert!(parse_rfc3339_to_unix("2026-01-01T00:00:00.Z").is_none());
 }
+
+#[test]
+fn r5_red_01_gemini_omitted_batch_stats_defers_usage_and_partial_output_id() {
+    let plane = open_plane(b"{}");
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+    let gem_target = make_target(
+        "gemini",
+        "gemini-2.5-pro",
+        "gem-main",
+        r#"{"gemini_api_version":"v1"}"#,
+    );
+    let gem_results = concat!(
+        r#"{"key":"g1","response":{"responseId":"gr_ns","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}}"#,
+        "\n"
+    );
+
+    // (a) Recovery-first: completed Gemini LRO omitting batchStats must defer RUN_USAGE
+    // and backfill request_counts.completed / batch_requests ledger from actual results.
+    let brec_r = json::to_vec(&json::json!({
+        "id": "batch_gem_ns_r",
+        "upstream_id": "batches/gem_ns_r",
+        "upstream_name": "gem-main",
+        "protocol": "gemini",
+        "work_ref": "wk_gem_ns_r",
+        "input_file_id": "file-1",
+        "endpoint": "/v1/chat/completions",
+        "model": "gemini-2.5-pro",
+        "completion_window": "24h",
+        "status": "in_progress",
+        "created_at": 1767000000u64,
+        "request_counts": {"total": 0, "completed": 0, "failed": 0},
+        "usage_settled": false
+    }))
+    .expect("brec_r");
+    let rreq = make_req(
+        ROUTE_RECOVERY,
+        p::RQ_RECOVERY,
+        "GET",
+        "/_internal/batches/recover",
+        "batch_id=batch_gem_ns_r",
+        &[],
+        "wk_gem_ns_r",
+    );
+    let (sess, _) = plane.request(&mut buf, &rreq, b"").expect("recover");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&batch_key("batch_gem_ns_r"), &brec_r)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let gem_done =
+        br#"{"name":"batches/gem_ns_r","done":true,"response":{"responsesFile":"files/gem_ns_out"}}"#;
+    let ans1 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem_done,
+    )
+    .expect("gem done");
+    assert!(
+        !ans1.records().flatten().any(|r| r.tag == pt::RUN_USAGE),
+        "Gemini completed LRO omitting batchStats must defer RUN_USAGE"
+    );
+    assert!(
+        ans1.records().flatten().any(|r| r.tag == pt::UP_NEW),
+        "Gemini recovery must emit UP_NEW to fetch responsesFile"
+    );
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd2");
+    let ans2 = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem_results.as_bytes(),
+    )
+    .expect("gem results");
+    assert!(ans2.records().flatten().any(|r| r.tag == pt::RUN_USAGE));
+    let ledgers = collect_ledgers(ans2.records());
+    assert_eq!(ledgers.get("input").copied(), Some(10 * 1_000_000));
+    assert_eq!(ledgers.get("output").copied(), Some(5 * 1_000_000));
+    assert_eq!(ledgers.get("batch_requests").copied(), Some(1_000_000));
+    let stored = extract_stores(ans2.records());
+    let settled: BatchRecord = json::parse(
+        stored
+            .get(&batch_key("batch_gem_ns_r"))
+            .expect("batch stored"),
+    )
+    .expect("parse");
+    assert_eq!(settled.request_counts.completed, 1);
+    assert_eq!(settled.request_counts.total, 1);
+    assert!(settled.usage_settled);
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // (b) Download-first: backfills completed count and batch_requests ledger when initially 0.
+    let brec_df = json::to_vec(&json::json!({
+        "id": "batch_gem_ns_df",
+        "upstream_id": "batches/gem_ns_df",
+        "upstream_name": "gem-main",
+        "protocol": "gemini",
+        "work_ref": "wk_gem_ns_df",
+        "input_file_id": "file-1",
+        "output_file_id": "file-out-batch_gem_ns_df",
+        "endpoint": "/v1/chat/completions",
+        "model": "gemini-2.5-pro",
+        "completion_window": "24h",
+        "status": "completed",
+        "created_at": 1767000000u64,
+        "request_counts": {"total": 0, "completed": 0, "failed": 0},
+        "results_path": "files/gem_ns_df_out",
+        "usage_settled": false
+    }))
+    .expect("brec_df");
+    let frec_df = json::to_vec(&json::json!({
+        "id": "file-out-batch_gem_ns_df",
+        "upstream_id": "batches/gem_ns_df",
+        "upstream_name": "gem-main",
+        "protocol": "gemini",
+        "filename": "batch_gem_ns_df-output.jsonl",
+        "purpose": "batch_output",
+        "bytes": 0u64,
+        "sha256_hex": "",
+        "created_at": 1767000000u64,
+        "item_count": 0u64,
+        "primary_model": "gemini-2.5-pro",
+        "endpoint": "/v1/chat/completions",
+        "results_path": "files/gem_ns_df_out",
+        "is_error_projection": false,
+        "batch_id": "batch_gem_ns_df",
+        "work_ref": "wk_gem_ns_df",
+        "usage_settled": false
+    }))
+    .expect("frec_df");
+    let creq = make_req(
+        ROUTE_FILES_CONTENT,
+        0,
+        "GET",
+        "/v1/files/file-out-batch_gem_ns_df/content",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &creq, b"").expect("content");
+    let mut sess = sess.expect("session");
+    let lp1 = encode_lookup_hits(&[(&file_key("file-out-batch_gem_ns_df"), &frec_df)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp1).expect("lp1");
+    let lp2 = encode_lookup_hits(&[(&batch_key("batch_gem_ns_df"), &brec_df)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp2).expect("lp2");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &gem_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem_results.as_bytes(),
+    )
+    .expect("body");
+    assert!(ans.records().flatten().any(|r| r.tag == pt::RUN_USAGE));
+    let ledgers = collect_ledgers(ans.records());
+    assert_eq!(ledgers.get("batch_requests").copied(), Some(1_000_000));
+    let stored = extract_stores(ans.records());
+    let settled: BatchRecord = json::parse(
+        stored
+            .get(&batch_key("batch_gem_ns_df"))
+            .expect("batch stored"),
+    )
+    .expect("parse");
+    assert_eq!(settled.request_counts.completed, 1);
+    assert_eq!(settled.request_counts.total, 1);
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // (c) Non-Completed terminal Gemini batch with partial successes emits output_file_id.
+    let partial = br#"{"name":"batches/gem_partial","metadata":{"state":"BATCH_STATE_CANCELLED","createTime":"2026-12-28T00:00:00Z","endTime":"2026-12-28T01:00:00Z","batchStats":{"requestCount":"2","successfulRequestCount":"1","failedRequestCount":"1"}},"response":{"responsesFile":"files/gem_partial_out"}}"#;
+    let ctx = BatchResponseCtx {
+        busbar_batch_id: "batch_gem_partial",
+        input_file_id: "file-1",
+        endpoint: "/v1/chat/completions",
+        model: Some("gemini-2.5-pro"),
+        completion_window: "24h",
+        metadata: None,
+        now_s: 1767000000,
+    };
+    let tr = translate_batch_response("gemini", &ctx, partial).expect("partial");
+    assert_eq!(tr.batch.status, BatchStatus::Cancelled);
+    assert_eq!(
+        tr.batch.output_file_id.as_deref(),
+        Some("file-out-batch_gem_partial")
+    );
+}
+
+#[test]
+fn r5_red_02_projection_allowlist_validates_value_shapes_and_part_keys() {
+    for (label, raw) in [
+        (
+            "temp_str",
+            r#"{"custom_id":"1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","temperature":"secret","messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "seed_obj",
+            r#"{"custom_id":"2","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","seed":{"secret":"x"},"messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "stream_str",
+            r#"{"custom_id":"3","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","stream":"secret","messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "logprobs_str",
+            r#"{"custom_id":"4","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","logprobs":"secret","messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "service_tier_secret",
+            r#"{"custom_id":"5","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","service_tier":"confidential-data","messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "reasoning_effort_secret",
+            r#"{"custom_id":"6","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","reasoning_effort":"confidential-data","messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "encoding_format_secret",
+            r#"{"custom_id":"7","method":"POST","url":"/v1/embeddings","body":{"model":"text-embedding-3-small","encoding_format":"confidential-data","input":"hi"}}"#,
+        ),
+        (
+            "truncation_secret",
+            r#"{"custom_id":"8","method":"POST","url":"/v1/responses","body":{"model":"gpt-4o-mini","truncation":"confidential-data","input":"hi"}}"#,
+        ),
+        (
+            "verbosity_secret",
+            r#"{"custom_id":"9","method":"POST","url":"/v1/responses","body":{"model":"gpt-4o-mini","verbosity":"confidential-data","input":"hi"}}"#,
+        ),
+        (
+            "modalities_secret",
+            r#"{"custom_id":"10","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","modalities":["confidential-data"],"messages":[{"role":"user","content":"hi"}]}}"#,
+        ),
+        (
+            "msg_role_obj",
+            r#"{"custom_id":"11","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":{"secret":"x"},"content":"hi"}]}}"#,
+        ),
+        (
+            "input_role_obj",
+            r#"{"custom_id":"12","method":"POST","url":"/v1/responses","body":{"model":"gpt-4o-mini","input":[{"role":{"secret":"x"},"content":"hi"}]}}"#,
+        ),
+        (
+            "part_extra_key",
+            r#"{"custom_id":"13","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":[{"type":"text","text":"ok","extra":"secret"}]}]}}"#,
+        ),
+        (
+            "part_type_obj",
+            r#"{"custom_id":"14","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":[{"type":{"secret":"x"},"text":"ok"}]}]}}"#,
+        ),
+    ] {
+        let item: BatchInputLine = json::parse_str(raw).expect(label);
+        let (_, complete) = build_conversation_projection(&[item]);
+        assert!(!complete, "{label} must mark PJ_TEXT_COMPLETE=0");
+    }
+
+    let clean: BatchInputLine = json::parse_str(
+        r#"{"custom_id":"ok","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","temperature":0.5,"seed":42,"logprobs":true,"service_tier":"auto","modalities":["text"],"messages":[{"role":"user","content":[{"type":"text","text":"ok"}]}]}}"#,
+    )
+    .expect("clean");
+    let (_, complete) = build_conversation_projection(&[clean]);
+    assert!(complete, "valid allowlisted shapes must remain complete");
+}
+
+#[test]
+fn r5_red_04_batch_errors_sanitize_arn_s3_and_normalize_object() {
+    let ctx = BatchResponseCtx {
+        busbar_batch_id: "batch_r5_err",
+        input_file_id: "file-1",
+        endpoint: "/v1/chat/completions",
+        model: Some("anthropic.claude-3-5-sonnet"),
+        completion_window: "24h",
+        metadata: None,
+        now_s: 1767000000,
+    };
+    let br_raw = br#"{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/abc","status":"Failed","message":"Unable to access s3://internal-bucket/in/file-1.jsonl with role arn:aws:iam::123456789012:role/BusbarBatch"}"#;
+    let br_tr = translate_batch_response("bedrock", &ctx, br_raw).expect("bedrock");
+    let br_msg = &br_tr.batch.errors.expect("errors").data[0].message;
+    assert!(!br_msg.contains("s3://"), "leaked s3 URI: {br_msg}");
+    assert!(!br_msg.contains("arn:"), "leaked ARN: {br_msg}");
+    assert!(
+        !br_msg.contains("internal-bucket"),
+        "leaked bucket: {br_msg}"
+    );
+    assert!(
+        !br_msg.contains("123456789012"),
+        "leaked account ID: {br_msg}"
+    );
+
+    let gem_raw = br#"{"name":"batches/gem_err","error":{"code":7,"message":"Denied arn:aws:iam::999999999999:role/Secret on s3://priv/out"}}"#;
+    let gem_tr = translate_batch_response("gemini", &ctx, gem_raw).expect("gemini");
+    let gem_msg = &gem_tr.batch.errors.expect("errors").data[0].message;
+    assert!(!gem_msg.contains("arn:"), "leaked ARN: {gem_msg}");
+    assert!(!gem_msg.contains("s3://"), "leaked s3 URI: {gem_msg}");
+    assert!(!gem_msg.contains("priv"), "leaked bucket: {gem_msg}");
+
+    let oai_raw = br#"{"id":"batch_o5","object":"batch","endpoint":"/v1/chat/completions","errors":{"object":"not-list","data":[]},"input_file_id":"f1","completion_window":"24h","status":"failed","output_file_id":null,"error_file_id":null,"created_at":1,"in_progress_at":null,"expires_at":null,"finalizing_at":null,"completed_at":null,"failed_at":2,"expired_at":null,"cancelling_at":null,"cancelled_at":null,"request_counts":{"total":1,"completed":0,"failed":1},"metadata":null}"#;
+    let oai_tr = translate_batch_response("openai", &ctx, oai_raw).expect("openai");
+    assert_eq!(oai_tr.batch.errors.expect("errors").object, "list");
+}
+
+#[test]
+fn r5_red_05_adjacent_pii_after_redacted_token_is_caught() {
+    let audit_limits = Limits {
+        pii_screening_mode: PiiMode::Audit,
+        ..Limits::default()
+    };
+    let redact_limits = Limits {
+        pii_screening_mode: PiiMode::Redact,
+        ..Limits::default()
+    };
+    let fake_sk = format!("{}{}", "sk-proj-", "secretkey1234567890");
+    let fake_aws = format!("{}{}", "AKIA", "A".repeat(16));
+    let ssn_sk = format!("000-00-0000{fake_sk}");
+    let ssn_aws = format!("000-00-0000{fake_aws}");
+    for (sample, secret) in [
+        (ssn_sk.as_str(), fake_sk.as_str()),
+        (ssn_aws.as_str(), fake_aws.as_str()),
+        ("000-00-0000victim@corp.com", "victim@corp.com"),
+    ] {
+        let jsonl = format!(
+            r#"{{"custom_id":"p1","method":"POST","url":"/v1/chat/completions","body":{{"model":"gpt-4o-mini","messages":[{{"role":"user","content":"{sample}"}}]}}}}"#
+        ) + "\n";
+        let audit = analyze_batch_jsonl(jsonl.as_bytes(), &audit_limits).expect("audit");
+        assert_eq!(
+            audit.pii_findings, 2,
+            "must count both PII tokens in {sample}"
+        );
+        let redacted = analyze_batch_jsonl(jsonl.as_bytes(), &redact_limits).expect("redact");
+        let text = String::from_utf8(redacted.screened_bytes.expect("screened")).expect("utf8");
+        assert!(text.contains("[REDACTED:SSN]"), "missing SSN tag in {text}");
+        assert!(
+            !text.contains(secret),
+            "leaked adjacent secret {secret}: {text}"
+        );
+    }
+}
+
+#[test]
+fn r5_red_06_best_of_enforced_in_token_estimate() {
+    let limits = Limits {
+        max_estimated_tokens_per_batch: 10_000,
+        ..Limits::default()
+    };
+    let raw = br#"{"custom_id":"b1","method":"POST","url":"/v1/completions","body":{"model":"gpt-3.5-turbo-instruct","prompt":"hi","max_tokens":4096,"best_of":20}}
+"#;
+    for retain in [true, false] {
+        let err = analyze_batch_jsonl_opts(raw, &limits, retain)
+            .expect_err("best_of must multiply estimated output tokens");
+        assert!(
+            err.contains("max_estimated_tokens_per_batch"),
+            "unexpected error for retain={retain}: {err}"
+        );
+    }
+}
+
+#[test]
+fn r5_red_07_output_gate_respects_max_file_bytes_below_projection_cap() {
+    let plane = open_plane(br#"{"limits":{"max_file_bytes":65536}}"#);
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+
+    // (a) OpenAI raw passthrough under RQ_OUTPUT exceeding max_file_bytes (< MAX_PROJECTION_BYTES).
+    let oai_target = make_target("openai", "gpt-4o-mini", "openai-primary", "{}");
+    let oai_frec = make_file_rec_json(FileRecSpec {
+        id: "file-oai-r57",
+        upstream_id: "file-oai-r57",
+        purpose: "batch_output",
+        ..FileRecSpec::default()
+    });
+    let req = make_req(
+        ROUTE_FILES_CONTENT,
+        p::RQ_OUTPUT,
+        "GET",
+        "/v1/files/file-oai-r57/content",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &req, b"").expect("oai req");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&file_key("file-oai-r57"), &oai_frec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &oai_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let big_oai = vec![b'a'; 100 * 1024];
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        &big_oai,
+    )
+    .expect("body");
+    let (st, rbody) = extract_response(ans.records());
+    assert_eq!(st, Some(502));
+    let err: ErrorResponse = json::parse(&rbody).expect("err");
+    assert_eq!(
+        err.error.code.as_deref(),
+        Some("upstream_response_too_large")
+    );
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // (b) Anthropic translated output under RQ_OUTPUT exceeding max_file_bytes (< MAX_PROJECTION_BYTES).
+    let anth_target = make_target("anthropic", "claude-sonnet-4-20250514", "anth-main", "{}");
+    let anth_frec = make_file_rec_json(FileRecSpec {
+        id: "file-anth-r57",
+        upstream_id: "msgbatch_r57",
+        upstream_name: "anth-main",
+        protocol: "anthropic",
+        purpose: "batch_output",
+        bytes: 0,
+        results_path: Some("/v1/messages/batches/msgbatch_r57/results"),
+        ..FileRecSpec::default()
+    });
+    let mut anth_raw = String::new();
+    for i in 0..250 {
+        anth_raw.push_str(&format!(
+            r#"{{"custom_id":"r{i:03}","result":{{"type":"succeeded","message":{{"id":"m","model":"c","content":[{{"type":"text","text":"x"}}],"stop_reason":"end_turn","usage":{{"input_tokens":1,"output_tokens":1}}}}}}}}"#,
+        ));
+        anth_raw.push('\n');
+    }
+    assert!(anth_raw.len() < 65536);
+    let areq = make_req(
+        ROUTE_FILES_CONTENT,
+        p::RQ_OUTPUT,
+        "GET",
+        "/v1/files/file-anth-r57/content",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &areq, b"").expect("anth req");
+    let mut sess = sess.expect("session");
+    let lp = encode_lookup_hits(&[(&file_key("file-anth-r57"), &anth_frec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &anth_target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        anth_raw.as_bytes(),
+    )
+    .expect("body");
+    let (st, rbody) = extract_response(ans.records());
+    assert_eq!(st, Some(502));
+    let err: ErrorResponse = json::parse(&rbody).expect("err");
+    assert_eq!(
+        err.error.code.as_deref(),
+        Some("upstream_response_too_large")
+    );
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+}
+
+#[test]
+fn r5_red_08_results_line_limit_returns_502_under_output_gate() {
+    let plane = open_plane(br#"{"limits":{"max_requests_per_batch":2}}"#);
+    let mut buf = HostPlane::buffer();
+    let head = encode_up_head(200);
+
+    let anth_target = make_target("anthropic", "claude-sonnet-4-20250514", "anth-main", "{}");
+    let anth_frec = make_file_rec_json(FileRecSpec {
+        id: "file-anth-r58",
+        upstream_id: "msgbatch_r58",
+        upstream_name: "anth-main",
+        protocol: "anthropic",
+        purpose: "batch_output",
+        bytes: 0,
+        results_path: Some("/v1/messages/batches/msgbatch_r58/results"),
+        ..FileRecSpec::default()
+    });
+    let anth_3 = concat!(
+        r#"{"custom_id":"1","result":{"type":"succeeded","message":{"id":"m1","model":"c","content":[{"type":"text","text":"a"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}}}"#,
+        "\n",
+        r#"{"custom_id":"2","result":{"type":"succeeded","message":{"id":"m2","model":"c","content":[{"type":"text","text":"b"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}}}"#,
+        "\n",
+        r#"{"custom_id":"3","result":{"type":"succeeded","message":{"id":"m3","model":"c","content":[{"type":"text","text":"c"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}}}"#,
+        "\n"
+    );
+
+    let gem_target = make_target("gemini", "gemini-2.5-pro", "gem-main", "{}");
+    let gem_frec = make_file_rec_json(FileRecSpec {
+        id: "file-gem-r58",
+        upstream_id: "batches/gem_r58",
+        upstream_name: "gem-main",
+        protocol: "gemini",
+        purpose: "batch_output",
+        bytes: 0,
+        results_path: Some("files/gem_r58_out"),
+        ..FileRecSpec::default()
+    });
+    let gem_3 = concat!(
+        r#"{"key":"1","response":{"responseId":"g1","candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"STOP"}]}}"#,
+        "\n",
+        r#"{"key":"2","response":{"responseId":"g2","candidates":[{"content":{"parts":[{"text":"b"}]},"finishReason":"STOP"}]}}"#,
+        "\n",
+        r#"{"key":"3","response":{"responseId":"g3","candidates":[{"content":{"parts":[{"text":"c"}]},"finishReason":"STOP"}]}}"#,
+        "\n"
+    );
+
+    for (fid, frec, target, payload) in [
+        ("file-anth-r58", anth_frec, anth_target, anth_3.as_bytes()),
+        ("file-gem-r58", gem_frec, gem_target, gem_3.as_bytes()),
+    ] {
+        let path = format!("/v1/files/{fid}/content");
+        let req = make_req(ROUTE_FILES_CONTENT, p::RQ_OUTPUT, "GET", &path, "", &[], "");
+        let (sess, _) = plane.request(&mut buf, &req, b"").expect("req");
+        let mut sess = sess.expect("session");
+        let lp = encode_lookup_hits(&[(&file_key(fid), &frec)]);
+        let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+        let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+        let _ =
+            HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+        let ans = HostPlane::piece(
+            &mut sess,
+            &mut buf,
+            p::FROM_UPSTREAM,
+            p::P_BODY | p::P_END,
+            payload,
+        )
+        .expect("body");
+        let (st, rbody) = extract_response(ans.records());
+        assert_eq!(st, Some(502), "{fid} must return 502 on max_lines overflow");
+        let err: ErrorResponse = json::parse(&rbody).expect("err");
+        assert_eq!(
+            err.error.code.as_deref(),
+            Some("upstream_response_too_large")
+        );
+        assert!(ans.records().flatten().any(|r| r.tag == pt::ATTEMPT));
+        let _ = HostPlane::end(sess, &mut buf).expect("end");
+    }
+}
