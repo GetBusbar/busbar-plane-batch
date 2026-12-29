@@ -265,3 +265,64 @@ fn all_emitted_openai_file_and_batch_payloads_conform_to_official_openapi_schema
             .unwrap_or_else(|e| panic!("translated {proto} Batch failed OpenAPI schema: {e}"));
     }
 }
+
+#[test]
+fn r2_anthropic_results_created_tool_use_and_cache_write_contract() {
+    let output_line_schema = compile_def("BatchRequestOutput");
+    let anth_results = concat!(
+        r#"{"custom_id":"req-tu","result":{"type":"succeeded","message":{"id":"msg_tu","model":"claude-sonnet-4-20250514","content":[{"type":"tool_use","id":"tu_1","name":"get_weather","input":{"city":"Boston"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":15}}}}"#,
+        "\n"
+    );
+    let (ok_jsonl, _, usage) =
+        translate_anthropic_results_jsonl(anth_results.as_bytes(), "claude-sonnet-4-20250514")
+            .expect("translate tool_use results");
+    assert_eq!(usage.input_tokens, 60);
+    assert_eq!(usage.input_tokens_details.cached_tokens, 20);
+    assert_eq!(usage.output_tokens, 15);
+    assert_eq!(usage.total_tokens, 75);
+
+    let line_str = std::str::from_utf8(&ok_jsonl)
+        .expect("utf8")
+        .lines()
+        .next()
+        .expect("non-empty output line");
+    output_line_schema
+        .validate(line_str.as_bytes())
+        .expect("tool_use output line must satisfy BatchRequestOutput schema");
+
+    let parsed: Value = json::parse_str(line_str).expect("parse output line");
+    let body = parsed
+        .get("response")
+        .and_then(|r| r.get("body"))
+        .expect("response.body");
+    assert!(
+        body.get("created").is_some_and(Value::is_u64),
+        "chat.completion body must include integer `created`"
+    );
+    let msg = body
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .expect("choice.message");
+    assert!(
+        msg.get("content").is_some_and(Value::is_null),
+        "tool_use-only assistant message must emit content: null"
+    );
+    let tool_calls = msg
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .expect("tool_calls array");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(
+        tool_calls[0].get("id").and_then(Value::as_str),
+        Some("tu_1")
+    );
+    assert_eq!(
+        tool_calls[0]
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str),
+        Some("get_weather")
+    );
+}
