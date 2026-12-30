@@ -586,11 +586,16 @@ fn admits_describes_and_validates_all_ten_routes_on_160_abi() {
     );
     assert_eq!(
         ledger_things,
-        BILLABLE_CLASSES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect::<Vec<_>>()
+        vec![
+            "input".to_owned(),
+            "output".to_owned(),
+            "cache_read".to_owned(),
+            "cache_write".to_owned(),
+            "batch_requests".to_owned(),
+            "per_request".to_owned(),
+        ]
     );
+    assert_eq!(ledger_things.len(), BILLABLE_CLASSES.len());
 
     for (id, (route_rec, path)) in &routes {
         let caller = *callers
@@ -3880,6 +3885,12 @@ fn r3_red_anthropic_usage_settlement_no_split_brain() {
         results_line.as_bytes(),
     )
     .expect("dl");
+    let (st_dl, body_dl) = extract_response(ans_dl.records());
+    assert_eq!(st_dl, Some(200), "post-recovery download must return 200");
+    assert!(
+        !body_dl.is_empty(),
+        "post-recovery download body must be non-empty"
+    );
     assert!(
         !ans_dl.records().flatten().any(|r| r.tag == pt::RUN_USAGE),
         "download after recovery must not emit a second RUN_USAGE"
@@ -4134,6 +4145,8 @@ fn r3_red_monotonic_non_terminal_and_terminal_timestamps_and_noop_store() {
         same_resp,
     )
     .expect("same poll");
+    let (st_same, _) = extract_response(ans.records());
+    assert_eq!(st_same, Some(200), "unchanged poll must return 200");
     assert!(
         !extract_stores(ans.records()).contains_key(&batch_key("batch_same")),
         "unchanged poll must not emit redundant STORE"
@@ -4304,8 +4317,8 @@ fn r3_red_memory_amplification_caps_and_kmp_linear_time() {
         }
     }
     assert!(
-        sent.len() <= 1024,
-        "Gemini translation must ignore non-object messages (got {} bytes)",
+        !sent.is_empty() && sent.len() <= 1024,
+        "Gemini translation must forward bounded UP_BODY ignoring non-object messages (got {} bytes)",
         sent.len()
     );
     let _ = HostPlane::end(sess, &mut buf).expect("end");
@@ -5060,12 +5073,15 @@ fn r3_cov_tenant_security_flags_and_retain_on_records() {
     // LOOKUP emits LK_CALLER
     let req = make_req(ROUTE_FILES_GET, 0, "GET", "/v1/files/file-sec", "", &[], "");
     let (sess, ans) = plane.request(&mut buf, &req, b"").expect("get req");
+    let mut saw_lookup = false;
     for rec in ans.records().flatten() {
         if rec.tag == pt::LOOKUP {
+            saw_lookup = true;
             let (lk, _) = rec.pod_tail::<p::LookupRec>().expect("LookupRec");
             assert_ne!(lk.flags & p::LK_CALLER, 0, "LOOKUP must carry LK_CALLER");
         }
     }
+    assert!(saw_lookup, "ROUTE_FILES_GET must emit pt::LOOKUP");
     if let Some(s) = sess {
         let _ = HostPlane::end(s, &mut buf);
     }
@@ -7177,8 +7193,8 @@ fn r4_red_f17_upload_clamps_store_ttl_and_gemini_expiration_time() {
         }
     });
     assert!(
-        ttl_s.is_some_and(|t| t <= 7200),
-        "OpenAI upload STORE TTL must clamp to upstream expires_at, got {ttl_s:?}"
+        ttl_s.is_some_and(|t| (3600..=7200).contains(&t)),
+        "OpenAI upload STORE TTL must clamp near upstream expires_at (~7200s), got {ttl_s:?}"
     );
     let _ = HostPlane::end(sess, &mut buf).expect("end");
 }
