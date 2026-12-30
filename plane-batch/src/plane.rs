@@ -796,14 +796,7 @@ impl Plane for BatchPlane {
                         return Err(Fail::refused_because(refused::R_INVALID, msg));
                     }
                     Err(TranslateError::TooLarge(msg)) => {
-                        respond_openai_error(
-                            out,
-                            413,
-                            &msg,
-                            "invalid_request_error",
-                            Some("input_file_id"),
-                            Some("file_too_large"),
-                        )?;
+                        fail_bad_gateway(out, s.is_recovery, &msg)?;
                         s.phase = Phase::Done;
                         return Ok(());
                     }
@@ -830,14 +823,7 @@ impl Plane for BatchPlane {
                             return Err(Fail::refused_because(refused::R_INVALID, msg));
                         }
                         Err(TranslateError::TooLarge(msg)) => {
-                            respond_openai_error(
-                                out,
-                                413,
-                                &msg,
-                                "invalid_request_error",
-                                Some("input_file_id"),
-                                Some("file_too_large"),
-                            )?;
+                            fail_bad_gateway(out, s.is_recovery, &msg)?;
                             s.phase = Phase::Done;
                             return Ok(());
                         }
@@ -1973,7 +1959,9 @@ impl BatchPlane {
             s.phase = Phase::Done;
             return Ok(());
         };
-        let cap = usize::try_from(frec.item_count).unwrap_or(0);
+        let cap = usize::try_from(frec.item_count)
+            .unwrap_or(0)
+            .min(self.settings.limits.max_requests_per_batch);
         let mut items = Vec::with_capacity(cap);
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
@@ -2368,7 +2356,7 @@ impl BatchPlane {
             upstream_id,
             upstream_name: s.target_upstream.clone(),
             protocol: proto.as_str().to_owned(),
-            filename: upload.filename.clone(),
+            filename: wire_file.filename.clone(),
             purpose: upload.purpose.clone(),
             bytes: wire_file.bytes.unwrap_or(upload.content.len() as u64),
             sha256_hex: sha256_hex(cx, &upload.content)?,
@@ -3079,9 +3067,10 @@ impl BatchPlane {
                 },
             )?;
         }
+        let terminal_ttl = terminal_batch_ttl(&updated, ttl);
         out.store(
             plane::LK_CALLER | plane::LK_RETAIN,
-            ttl,
+            terminal_ttl,
             &batch_key(&updated.batch.id),
             &rec_json,
         )?;
@@ -3659,6 +3648,14 @@ fn apply_monotonic_prev(prev: &StoredBatchRecord, updated: &mut StoredBatchRecor
     }
 }
 
+fn terminal_batch_ttl(brec: &StoredBatchRecord, default_ttl: u64) -> u64 {
+    let result_ttl = brec
+        .output_expires_after_secs
+        .map(|secs| secs.clamp(MIN_EXPIRES_AFTER_SECS, MAX_RECORD_TTL_SECS))
+        .unwrap_or(default_ttl);
+    default_ttl.max(result_ttl).min(MAX_RECORD_TTL_SECS)
+}
+
 fn persist_batch_record(
     out: &mut Out,
     brec: &StoredBatchRecord,
@@ -3667,7 +3664,10 @@ fn persist_batch_record(
     active_batch_ttl: u64,
 ) -> Res {
     let (flags, store_ttl) = if brec.batch.status.is_terminal() {
-        (plane::LK_CALLER | plane::LK_RETAIN, ttl)
+        (
+            plane::LK_CALLER | plane::LK_RETAIN,
+            terminal_batch_ttl(brec, ttl),
+        )
     } else {
         (plane::LK_CALLER, active_batch_ttl)
     };
@@ -3782,10 +3782,15 @@ fn assemble_staged_chunks(
         return Err(Fail::failed(failed::F_INTERNAL));
     }
     let mut by_key: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+    let mut total_bytes = 0u64;
     for &(k, v) in hits {
         by_key.insert(k, v);
+        total_bytes = total_bytes.saturating_add(v.len() as u64);
     }
-    let cap = usize::try_from(expected_bytes).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
+    if total_bytes != expected_bytes {
+        return Err(Fail::failed(failed::F_INTERNAL));
+    }
+    let cap = usize::try_from(total_bytes).map_err(|_| Fail::failed(failed::F_INTERNAL))?;
     let mut assembled = Vec::with_capacity(cap);
     for idx in 0..expected_chunks {
         let key = chunk_key(file_id, idx);
@@ -3852,6 +3857,7 @@ fn register_new_result_files(
         .output_expires_after_secs
         .map(|secs| secs.clamp(MIN_EXPIRES_AFTER_SECS, MAX_RECORD_TTL_SECS))
         .unwrap_or(ttl);
+    let mut pending: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     if prev.is_none_or(|p| p.batch.output_file_id != updated.batch.output_file_id) {
         if let Some(fid) = updated.batch.output_file_id.as_deref() {
             let frec = make_result_file_record(
@@ -3867,8 +3873,7 @@ fn register_new_result_files(
             if bytes.len() > INLINE_CHUNK_BYTES {
                 return Err(RecordEncodeError::TooLarge);
             }
-            out.store(plane::LK_CALLER, result_ttl, &file_key(fid), &bytes)
-                .map_err(|_| RecordEncodeError::Internal)?;
+            pending.push((file_key(fid), bytes));
         }
     }
     if prev.is_none_or(|p| p.batch.error_file_id != updated.batch.error_file_id) {
@@ -3886,9 +3891,12 @@ fn register_new_result_files(
             if bytes.len() > INLINE_CHUNK_BYTES {
                 return Err(RecordEncodeError::TooLarge);
             }
-            out.store(plane::LK_CALLER, result_ttl, &file_key(fid), &bytes)
-                .map_err(|_| RecordEncodeError::Internal)?;
+            pending.push((file_key(fid), bytes));
         }
+    }
+    for (key, bytes) in pending {
+        out.store(plane::LK_CALLER, result_ttl, &key, &bytes)
+            .map_err(|_| RecordEncodeError::Internal)?;
     }
     Ok(())
 }
