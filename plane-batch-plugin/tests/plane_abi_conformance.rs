@@ -10384,3 +10384,415 @@ fn r5_cov_03_gemini_jsonl_ignores_numeric_message_element() {
     assert_eq!(contents.len(), 1);
     assert_eq!(contents[0]["parts"][0]["text"].as_str(), Some("hello"));
 }
+
+#[test]
+fn r6_red_gemini_null_usage_metadata_does_not_synthesize_zero_usage_or_shadow_nested() {
+    let ctx = BatchResponseCtx {
+        busbar_batch_id: "batch_gem_null",
+        input_file_id: "file-1",
+        endpoint: "/v1/chat/completions",
+        model: Some("gemini-2.5-pro"),
+        completion_window: "24h",
+        metadata: None,
+        now_s: 1_767_000_000,
+    };
+
+    // 1. Explicit `"usageMetadata": null` with no nested usage must yield `usage == None`
+    //    so deferred results usage settlement is NOT skipped.
+    let raw_null = br#"{"name":"batches/gem-null-1","metadata":{"state":"BATCH_STATE_SUCCEEDED","output":{"responsesFile":"files/gem-out-1"}},"usageMetadata":null}"#;
+    let tr_null = translate_batch_response("gemini", &ctx, raw_null).expect("parse null usage");
+    assert!(
+        tr_null.batch.usage.is_none(),
+        "explicit JSON null usageMetadata must yield None, got {:?}",
+        tr_null.batch.usage
+    );
+
+    // 2. Root `"usageMetadata": null` must NOT shadow valid nested `response.usageMetadata`.
+    let raw_shadow = br#"{"name":"batches/gem-null-2","usageMetadata":null,"response":{"responsesFile":"files/gem-out-2","usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":45,"totalTokenCount":165}},"metadata":{"state":"BATCH_STATE_SUCCEEDED"}}"#;
+    let tr_shadow = translate_batch_response("gemini", &ctx, raw_shadow).expect("parse nested");
+    let u = tr_shadow
+        .batch
+        .usage
+        .expect("nested response.usageMetadata must not be shadowed by root null");
+    assert_eq!(u.input_tokens, 120);
+    assert_eq!(u.output_tokens, 45);
+    assert_eq!(u.total_tokens, 165);
+}
+
+#[test]
+fn r6_red_anthropic_and_gemini_nullable_usage_counters_parse_cleanly() {
+    let anth_jsonl = br#"{"custom_id":"a-null","result":{"type":"succeeded","message":{"id":"msg_n1","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}}}}
+"#;
+    let (ok_a, _, usage_a) =
+        translate_anthropic_results_jsonl(anth_jsonl, "claude-sonnet-4-20250514")
+            .expect("Anthropic nullable cache_*_input_tokens must parse cleanly");
+    assert_eq!(usage_a.input_tokens, 10);
+    assert_eq!(usage_a.output_tokens, 5);
+    assert!(!ok_a.is_empty());
+
+    let gem_jsonl = br#"{"key":"g-null","response":{"responseId":"r1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6,"thoughtsTokenCount":null,"cachedContentTokenCount":null}}}
+"#;
+    let (ok_g, _, usage_g) = translate_gemini_results_jsonl(gem_jsonl, "gemini-2.5-pro")
+        .expect("Gemini nullable usageMetadata counters must parse cleanly");
+    assert_eq!(usage_g.input_tokens, 12);
+    assert_eq!(usage_g.output_tokens, 6);
+    assert!(!ok_g.is_empty());
+}
+
+#[test]
+fn r6_red_finish_reasons_responses_incomplete_and_empty_inner_error() {
+    // 1. Anthropic stop_reason="refusal" -> finish_reason="content_filter",
+    //    "model_context_window_exceeded" -> "length", and empty inner error falls back to outer.
+    let anth = concat!(
+        r#"{"custom_id":"r-ref","result":{"type":"succeeded","message":{"id":"m1","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":""}],"stop_reason":"refusal","usage":{"input_tokens":5,"output_tokens":1}}}}"#,
+        "\n",
+        r#"{"custom_id":"r-ctx","result":{"type":"succeeded","message":{"id":"m2","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"cut"}],"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":5,"output_tokens":2}}}}"#,
+        "\n",
+        r#"{"custom_id":"r-err","result":{"type":"errored","error":{"type":"api_error","message":"outer diag","error":{"type":"","message":""}}}}"#,
+        "\n"
+    );
+    let (ok_a, err_a, _) =
+        translate_anthropic_results_jsonl(anth.as_bytes(), "claude-sonnet-4-20250514")
+            .expect("translate anth");
+    let ok_lines: Vec<json::Value> = std::str::from_utf8(&ok_a)
+        .expect("utf8")
+        .lines()
+        .map(|l| json::parse_str(l).expect("json"))
+        .collect();
+    assert_eq!(
+        ok_lines[0]["response"]["body"]["choices"][0]["finish_reason"].as_str(),
+        Some("content_filter")
+    );
+    assert_eq!(
+        ok_lines[1]["response"]["body"]["choices"][0]["finish_reason"].as_str(),
+        Some("length")
+    );
+    let err_line: json::Value =
+        json::parse_str(std::str::from_utf8(&err_a).expect("utf8").trim()).expect("err json");
+    assert_eq!(err_line["error"]["code"].as_str(), Some("api_error"));
+    assert_eq!(err_line["error"]["message"].as_str(), Some("outer diag"));
+
+    // 2. Gemini promptFeedback.blockReason without candidates -> finish_reason="content_filter"
+    //    and /v1/responses truncated/filtered outputs -> status="incomplete".
+    let gem = br#"{"key":"g-blk","response":{"responseId":"rblk","modelVersion":"gemini-2.5-pro","promptFeedback":{"blockReason":"SAFETY"}}}
+"#;
+    let (ok_g_chat, _, _) =
+        translate_gemini_results_jsonl(gem, "gemini-2.5-pro").expect("translate gem chat");
+    let g_chat: json::Value =
+        json::parse_str(std::str::from_utf8(&ok_g_chat).expect("utf8").trim()).expect("json");
+    assert_eq!(
+        g_chat["response"]["body"]["choices"][0]["finish_reason"].as_str(),
+        Some("content_filter")
+    );
+
+    let plane_r = open_plane(b"{}");
+    let mut rbuf = HostPlane::buffer();
+    let rhead = encode_up_head(200);
+    let gem_target = make_target("gemini", "gemini-2.5-pro", "gem-resp", "{}");
+    let gem_frec = json::to_vec(&json::json!({
+        "id": "file-gem-r6-resp",
+        "upstream_id": "batches/gem-r6-resp",
+        "upstream_name": "gem-resp",
+        "protocol": "gemini",
+        "filename": "batch_r6-output.jsonl",
+        "purpose": "batch_output",
+        "bytes": 0u64,
+        "sha256_hex": "",
+        "created_at": 1_767_000_000u64,
+        "item_count": 1u64,
+        "primary_model": "gemini-2.5-pro",
+        "endpoint": "/v1/responses",
+        "results_path": "files/gem-out-r6-resp",
+        "is_error_projection": false,
+        "batch_id": "batch_r6_resp",
+        "work_ref": null,
+        "usage_settled": true
+    }))
+    .expect("frec");
+    let rreq = make_req(
+        ROUTE_FILES_CONTENT,
+        0,
+        "GET",
+        "/v1/files/file-gem-r6-resp/content",
+        "",
+        &[],
+        "",
+    );
+    let (rsess, _) = plane_r.request(&mut rbuf, &rreq, b"").expect("req");
+    let mut rsess = rsess.expect("sess");
+    let rlp = encode_lookup_hits(&[(&file_key("file-gem-r6-resp"), &gem_frec)]);
+    let _ = HostPlane::piece(&mut rsess, &mut rbuf, p::FROM_CORE, p::P_LOOKUP, &rlp).expect("lp");
+    let _ = HostPlane::upstream(&mut rsess, &mut rbuf, &gem_target).expect("up");
+    let _ =
+        HostPlane::piece(&mut rsess, &mut rbuf, p::FROM_UPSTREAM, p::P_HEAD, &rhead).expect("hd");
+    let rans = HostPlane::piece(
+        &mut rsess,
+        &mut rbuf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        gem,
+    )
+    .expect("body");
+    let (rst, rbody) = extract_response(rans.records());
+    assert_eq!(rst, Some(200));
+    let _ = HostPlane::end(rsess, &mut rbuf).expect("end");
+    let g_resp: json::Value =
+        json::parse_str(std::str::from_utf8(&rbody).expect("utf8").trim()).expect("json");
+    assert_eq!(
+        g_resp["response"]["body"]["status"].as_str(),
+        Some("incomplete")
+    );
+    assert_eq!(
+        g_resp["response"]["body"]["incomplete_details"]["reason"].as_str(),
+        Some("content_filter")
+    );
+}
+
+#[test]
+fn r6_red_openai_batch_rejects_same_output_and_error_file_id_and_unsafe_get_cancel_ids() {
+    let ctx = BatchResponseCtx {
+        busbar_batch_id: "batch_same_fe",
+        input_file_id: "file-in-1",
+        endpoint: "/v1/chat/completions",
+        model: Some("gpt-4o-mini"),
+        completion_window: "24h",
+        metadata: None,
+        now_s: 1_767_000_000,
+    };
+    let same_fe = br#"{"id":"batch_oai_same","object":"batch","endpoint":"/v1/chat/completions","input_file_id":"file-in-1","completion_window":"24h","status":"completed","output_file_id":"file-dup-1","error_file_id":"file-dup-1","created_at":1767000000,"request_counts":{"total":1,"completed":1,"failed":0}}"#;
+    assert!(
+        translate_batch_response("openai", &ctx, same_fe).is_err(),
+        "output_file_id == error_file_id must be rejected"
+    );
+
+    let opts = ProviderOptions::default();
+    assert!(translate_get_batch("openai", "../admin?x=1", &opts).is_err());
+    assert!(translate_get_batch("anthropic", "msgbatch/../../x", &opts).is_err());
+    assert!(translate_get_batch("gemini", "files/not-a-batch", &opts).is_err());
+    assert!(translate_get_batch("gemini", "abc:cancel", &opts).is_err());
+    assert!(translate_get_batch("bedrock", "..", &opts).is_err());
+    assert!(
+        busbar_plane_batch::translate::translate_cancel_batch("openai", "b1/../../x", &opts)
+            .is_err()
+    );
+    assert!(
+        busbar_plane_batch::translate::translate_cancel_batch("gemini", "abc:delete", &opts)
+            .is_err()
+    );
+    assert!(busbar_plane_batch::translate::translate_cancel_batch("bedrock", "..", &opts).is_err());
+}
+
+#[test]
+fn r6_red_rewrite_preserves_multimodal_parts_and_omitted_content() {
+    let raw = concat!(
+        r#"{"custom_id":"mm1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"text","text":"Call 123-45-6789"},{"type":"image_url","image_url":{"url":"https://img.example/a.png"}}]},{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}}"#,
+        "\n"
+    );
+    let mut analysis = analyze_batch_jsonl(raw.as_bytes(), &Limits::default()).expect("analyze");
+    let rewrite = br#"{"messages":[{"role":"user","content":"Call [REDACTED]"},{"role":"assistant","content":""}]}"#;
+    let rewritten =
+        apply_conversation_rewrite(&mut analysis.items, rewrite).expect("apply rewrite");
+    let line: json::Value =
+        json::parse_str(std::str::from_utf8(&rewritten).expect("utf8").trim()).expect("json");
+    let msgs = line["body"]["messages"].as_array().expect("messages");
+    let user_parts = msgs[0]["content"]
+        .as_array()
+        .expect("multimodal content array must be preserved on rewrite");
+    assert_eq!(user_parts.len(), 2);
+    assert_eq!(user_parts[0]["text"].as_str(), Some("Call [REDACTED]"));
+    assert_eq!(user_parts[1]["type"].as_str(), Some("image_url"));
+    assert!(
+        msgs[1].get("content").is_none(),
+        "omitted assistant content must not gain empty string on no-op rewrite"
+    );
+
+    // Mixed bare string + object text part + image_url must redact bare string too.
+    let raw_mixed = concat!(
+        r#"{"custom_id":"mm2","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o","messages":[{"role":"user","content":["SECRET_SSN_123",{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://img.example/b.png"}}]}]}}"#,
+        "
+"
+    );
+    let mut analysis2 =
+        analyze_batch_jsonl(raw_mixed.as_bytes(), &Limits::default()).expect("analyze mixed");
+    let rewritten2 = apply_conversation_rewrite(
+        &mut analysis2.items,
+        br#"{"messages":[{"role":"user","content":"[REDACTED]\nhello"}]}"#,
+    )
+    .expect("apply mixed rewrite");
+    let line2: json::Value =
+        json::parse_str(std::str::from_utf8(&rewritten2).expect("utf8").trim()).expect("json");
+    let parts2 = line2["body"]["messages"][0]["content"]
+        .as_array()
+        .expect("mixed content array preserved");
+    assert_eq!(parts2.len(), 2);
+    assert!(!std::str::from_utf8(&rewritten2)
+        .expect("utf8")
+        .contains("SECRET_SSN_123"));
+    assert_eq!(parts2[1]["type"].as_str(), Some("image_url"));
+}
+
+#[test]
+fn r6_red_streaming_pii_block_precedes_dup_id_and_redact_preserves_key_collisions() {
+    // 1. Streaming path under PiiMode::Block must emit PiiBlocked (not Invalid duplicate custom_id)
+    //    when a duplicate custom_id line also contains PII.
+    let raw_dup_pii = concat!(
+        r#"{"custom_id":"dup-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o","messages":[{"role":"user","content":"ok"}]}}"#,
+        "\n",
+        r#"{"custom_id":"dup-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o","messages":[{"role":"user","content":"contact user@example.com"}]}}"#,
+        "\n"
+    );
+    let block_limits = Limits {
+        pii_screening_mode: PiiMode::Block,
+        ..Limits::default()
+    };
+    let err = analyze_batch_jsonl_opts(raw_dup_pii.as_bytes(), &block_limits, false)
+        .expect_err("must block PII");
+    assert!(
+        err.contains("PII screening blocked"),
+        "streaming path must check PiiMode::Block before duplicate custom_id, got {err:?}"
+    );
+
+    // 2. Redacting two distinct PII keys in body must not silently drop one via key collision.
+    let raw_col = concat!(
+        r#"{"custom_id":"kcol","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o","a@example.com":"v1","b@example.com":"v2","messages":[{"role":"user","content":"hi"}]}}"#,
+        "\n"
+    );
+    let redact_limits = Limits {
+        pii_screening_mode: PiiMode::Redact,
+        ..Limits::default()
+    };
+    let res = analyze_batch_jsonl_opts(raw_col.as_bytes(), &redact_limits, true).expect("redact");
+    let red_bytes = res.screened_bytes.expect("redacted bytes");
+    let line: json::Value =
+        json::parse_str(std::str::from_utf8(&red_bytes).expect("utf8").trim()).expect("json");
+    let body_obj = line["body"].as_object().expect("body object");
+    assert_eq!(
+        body_obj.len(),
+        4,
+        "redacted PII keys must be disambiguated instead of overwriting: {body_obj:?}"
+    );
+}
+
+#[test]
+fn r6_red_terminal_batch_ttl_covers_output_expires_after_and_upload_truncates_stored_filename() {
+    // 1. Terminal batch TTL must be at least output_expires_after.seconds (e.g. 86400 > default 3600)
+    //    so batch:<id> never expires before file:<output_file_id>.
+    let plane = open_plane(br#"{"limits":{"default_file_ttl_secs":3600}}"#);
+    let mut buf = HostPlane::buffer();
+    let target = make_target("anthropic", "claude-sonnet-4-20250514", "anth-ttl", "{}");
+    let head = encode_up_head(200);
+    let stored_brec = json::to_vec(&json::json!({
+        "id": "batch_ttl_r6",
+        "upstream_id": "msgbatch_ttl_r6",
+        "upstream_name": "anth-ttl",
+        "protocol": "anthropic",
+        "work_ref": "wk_ttl_r6",
+        "input_file_id": "file-1",
+        "endpoint": "/v1/chat/completions",
+        "model": "claude-sonnet-4-20250514",
+        "completion_window": "24h",
+        "status": "in_progress",
+        "created_at": 1_767_000_000u64,
+        "request_counts": {"total": 1, "completed": 0, "failed": 0},
+        "usage_settled": false,
+        "output_expires_after_secs": 86_400u64
+    }))
+    .expect("brec");
+    let req = make_req(
+        ROUTE_BATCHES_GET,
+        0,
+        "GET",
+        "/v1/batches/batch_ttl_r6",
+        "",
+        &[],
+        "",
+    );
+    let (sess, _) = plane.request(&mut buf, &req, b"").expect("req");
+    let mut sess = sess.expect("sess");
+    let lp = encode_lookup_hits(&[(&batch_key("batch_ttl_r6"), &stored_brec)]);
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_CORE, p::P_LOOKUP, &lp).expect("lp");
+    let _ = HostPlane::upstream(&mut sess, &mut buf, &target).expect("up");
+    let _ = HostPlane::piece(&mut sess, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let ended = br#"{"id":"msgbatch_ttl_r6","processing_status":"ended","results_url":"https://api.anthropic.com/v1/messages/batches/msgbatch_ttl_r6/results","request_counts":{"processing":0,"succeeded":1,"errored":0,"canceled":0,"expired":0}}"#;
+    let ans = HostPlane::piece(
+        &mut sess,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        ended,
+    )
+    .expect("body");
+    let bkey = batch_key("batch_ttl_r6");
+    let batch_ttl = ans
+        .records()
+        .flatten()
+        .find_map(|r| {
+            if r.tag == pt::STORE {
+                let (st, tail) = r.pod_tail::<p::StoreRec>().ok()?;
+                let (k, _) = tail.split_at_checked(st.key_len as usize)?;
+                if k == bkey.as_slice() {
+                    return Some(st.ttl_s);
+                }
+            }
+            None
+        })
+        .expect("batch STORE record");
+    assert!(
+        batch_ttl >= 86_400,
+        "terminal batch TTL ({batch_ttl}) must be >= output_expires_after_secs (86400)"
+    );
+    let _ = HostPlane::end(sess, &mut buf).expect("end");
+
+    // 2. OpenAI upload whose upstream response returns a >255-byte filename must persist the
+    //    truncated filename matching the POST response.
+    let long_name = format!("{}.jsonl", "f".repeat(300));
+    let mut mp = Vec::new();
+    mp.extend_from_slice(
+        b"--b6\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--b6\r\nContent-Disposition: form-data; name=\"file\"; filename=\"short.jsonl\"\r\nContent-Type: application/jsonl\r\n\r\n",
+    );
+    mp.extend_from_slice(
+        br#"{"custom_id":"u1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}}"#,
+    );
+    mp.extend_from_slice(b"\n--b6--\r\n");
+    let oai_target = make_target("openai", "gpt-4o-mini", "oai-fn", "{}");
+    let up_hdrs = [Pair {
+        name: Str::new("content-type"),
+        value: Bytes::new(b"multipart/form-data; boundary=b6"),
+    }];
+    let req_up = make_req(ROUTE_FILES_UPLOAD, 0, "POST", "/v1/files", "", &up_hdrs, "");
+    let (sess_u, _) = plane.request(&mut buf, &req_up, &mp).expect("upload req");
+    let mut sess_u = sess_u.expect("sess_u");
+    let _ = HostPlane::upstream(&mut sess_u, &mut buf, &oai_target).expect("up");
+    let _ =
+        HostPlane::piece(&mut sess_u, &mut buf, p::FROM_UPSTREAM, p::P_HEAD, &head).expect("hd");
+    let up_file = json::to_vec(&json::json!({
+        "id": "file-oai-long",
+        "object": "file",
+        "bytes": 120,
+        "created_at": 1_767_000_000u64,
+        "filename": long_name,
+        "purpose": "batch",
+        "status": "processed"
+    }))
+    .expect("up file");
+    let ans_u = HostPlane::piece(
+        &mut sess_u,
+        &mut buf,
+        p::FROM_UPSTREAM,
+        p::P_BODY | p::P_END,
+        &up_file,
+    )
+    .expect("body");
+    let (st_u, body_u) = extract_response(ans_u.records());
+    assert_eq!(st_u, Some(200));
+    let wire_f: OpenAIFile = json::parse(&body_u).expect("OpenAIFile");
+    let stores_u = extract_stores(ans_u.records());
+    let stored_f: FileRecord =
+        json::parse(stores_u.get(&file_key(&wire_f.id)).expect("file store")).expect("FileRecord");
+    assert_eq!(
+        stored_f.filename, wire_f.filename,
+        "stored FileRecord.filename must match truncated POST wire filename"
+    );
+    assert!(stored_f.filename.len() <= 255);
+    let _ = HostPlane::end(sess_u, &mut buf).expect("end");
+}
