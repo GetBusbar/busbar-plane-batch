@@ -484,9 +484,13 @@ def _start_contract_server(
                 self._send_json(404, fixtures["ErrorResponse"])
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    try:
+        port = int(server.server_address[1])
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+    except Exception:
+        server.server_close()
+        raise
     return server, port, thread
 
 
@@ -711,11 +715,18 @@ def run_http_contract_leg(
                 if client is not None:
                     client.close()
     finally:
-        if conn is not None:
-            conn.close()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+        try:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
+        finally:
+            thread.join(timeout=5)
     return passed, total, skipped, failures, sdk_note
 
 
@@ -914,7 +925,24 @@ def main() -> int:
     print(f"PASS: negative control ({len(negatives)} malformed payloads rejected)")
 
     # Leg 3: Loopback HTTP CRUD + error-envelope + optional official OpenAI SDK contract check.
-    passed, total, skipped, failures, sdk_note = run_http_contract_leg(defs, fixtures)
+    try:
+        passed, total, skipped, failures, sdk_note = run_http_contract_leg(defs, fixtures)
+    except Exception as exc:
+        reason = f"HTTP contract leg raised unexpected error: {exc}"
+        print(f"FAIL: {reason}", file=sys.stderr)
+        write_outputs(
+            out_dir,
+            suite,
+            "fail",
+            True,
+            reason,
+            passed=0,
+            total=1,
+            failed=1,
+            control_status="pass",
+            neg_control_status="graded-red",
+        )
+        return 1
     (out_dir / "http-contract.log").write_text(
         f"http-contract: {passed}/{total} skipped={skipped} ({sdk_note})\n"
         + "\n".join(failures)

@@ -350,6 +350,12 @@ pub(crate) fn translate_create_batch_bounded(
                     "failed to encode OpenAI batch create request",
                 ))
             })?;
+            if body.len() > max_file_bytes {
+                return Err(TranslateError::TooLarge(format!(
+                    "OpenAI batch create payload exceeds max_file_bytes ({} > {max_file_bytes})",
+                    body.len()
+                )));
+            }
             Ok(TranslatedRequest {
                 method: "POST",
                 path: String::from("/v1/batches"),
@@ -373,12 +379,21 @@ pub(crate) fn translate_create_batch_bounded(
             input.opts,
             max_file_bytes,
         ),
-        Protocol::Bedrock => translate_bedrock_create(
-            input.model,
-            input.busbar_batch_id,
-            input.input_file_id,
-            input.opts,
-        ),
+        Protocol::Bedrock => {
+            let tr = translate_bedrock_create(
+                input.model,
+                input.busbar_batch_id,
+                input.input_file_id,
+                input.opts,
+            )?;
+            if tr.body.len() > max_file_bytes {
+                return Err(TranslateError::TooLarge(format!(
+                    "Bedrock batch create payload exceeds max_file_bytes ({} > {max_file_bytes})",
+                    tr.body.len()
+                )));
+            }
+            Ok(tr)
+        }
     }
 }
 
@@ -389,23 +404,47 @@ pub fn translate_get_batch(
     opts: &ProviderOptions,
 ) -> Result<TranslatedRequest, TranslateError> {
     match protocol {
-        "openai" => Ok(TranslatedRequest {
-            method: "GET",
-            path: format!("/v1/batches/{upstream_id}"),
-            headers: Vec::new(),
-            body: Vec::new(),
-        }),
-        "anthropic" => Ok(TranslatedRequest {
-            method: "GET",
-            path: format!("/v1/messages/batches/{upstream_id}"),
-            headers: vec![("anthropic-version", opts.anthropic_version().to_owned())],
-            body: Vec::new(),
-        }),
+        "openai" => {
+            if !is_safe_path_id(upstream_id) {
+                return Err(TranslateError::Invalid(String::from(
+                    "invalid OpenAI upstream batch id",
+                )));
+            }
+            Ok(TranslatedRequest {
+                method: "GET",
+                path: format!("/v1/batches/{upstream_id}"),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
+        "anthropic" => {
+            if !is_safe_path_id(upstream_id) {
+                return Err(TranslateError::Invalid(String::from(
+                    "invalid Anthropic upstream batch id",
+                )));
+            }
+            Ok(TranslatedRequest {
+                method: "GET",
+                path: format!("/v1/messages/batches/{upstream_id}"),
+                headers: vec![("anthropic-version", opts.anthropic_version().to_owned())],
+                body: Vec::new(),
+            })
+        }
         "gemini" => {
             let ver = opts.gemini_api_version();
             let path = if upstream_id.starts_with("batches/") {
+                if !is_safe_gemini_resource(upstream_id, "batches/") {
+                    return Err(TranslateError::Invalid(String::from(
+                        "invalid Gemini upstream batch resource name",
+                    )));
+                }
                 format!("/{ver}/{upstream_id}")
             } else {
+                if !is_safe_path_id(upstream_id) || upstream_id.contains(':') {
+                    return Err(TranslateError::Invalid(String::from(
+                        "invalid Gemini upstream batch id",
+                    )));
+                }
                 format!("/{ver}/batches/{upstream_id}")
             };
             Ok(TranslatedRequest {
@@ -415,15 +454,27 @@ pub fn translate_get_batch(
                 body: Vec::new(),
             })
         }
-        "bedrock" => Ok(TranslatedRequest {
-            method: "GET",
-            path: format!(
-                "/model-invocation-job/{}",
-                percent_encode_unreserved(upstream_id)
-            ),
-            headers: Vec::new(),
-            body: Vec::new(),
-        }),
+        "bedrock" => {
+            if upstream_id.is_empty()
+                || matches!(upstream_id, "." | "..")
+                || upstream_id
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                return Err(TranslateError::Invalid(String::from(
+                    "invalid Bedrock upstream job id",
+                )));
+            }
+            Ok(TranslatedRequest {
+                method: "GET",
+                path: format!(
+                    "/model-invocation-job/{}",
+                    percent_encode_unreserved(upstream_id)
+                ),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
         other => Err(TranslateError::Config(format!(
             "unsupported batch provider protocol `{other}`"
         ))),
@@ -437,23 +488,47 @@ pub fn translate_cancel_batch(
     opts: &ProviderOptions,
 ) -> Result<TranslatedRequest, TranslateError> {
     match protocol {
-        "openai" => Ok(TranslatedRequest {
-            method: "POST",
-            path: format!("/v1/batches/{upstream_id}/cancel"),
-            headers: Vec::new(),
-            body: Vec::new(),
-        }),
-        "anthropic" => Ok(TranslatedRequest {
-            method: "POST",
-            path: format!("/v1/messages/batches/{upstream_id}/cancel"),
-            headers: vec![("anthropic-version", opts.anthropic_version().to_owned())],
-            body: Vec::new(),
-        }),
+        "openai" => {
+            if !is_safe_path_id(upstream_id) {
+                return Err(TranslateError::Invalid(String::from(
+                    "invalid OpenAI upstream batch id",
+                )));
+            }
+            Ok(TranslatedRequest {
+                method: "POST",
+                path: format!("/v1/batches/{upstream_id}/cancel"),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
+        "anthropic" => {
+            if !is_safe_path_id(upstream_id) {
+                return Err(TranslateError::Invalid(String::from(
+                    "invalid Anthropic upstream batch id",
+                )));
+            }
+            Ok(TranslatedRequest {
+                method: "POST",
+                path: format!("/v1/messages/batches/{upstream_id}/cancel"),
+                headers: vec![("anthropic-version", opts.anthropic_version().to_owned())],
+                body: Vec::new(),
+            })
+        }
         "gemini" => {
             let ver = opts.gemini_api_version();
             let path = if upstream_id.starts_with("batches/") {
+                if !is_safe_gemini_resource(upstream_id, "batches/") {
+                    return Err(TranslateError::Invalid(String::from(
+                        "invalid Gemini upstream batch resource name",
+                    )));
+                }
                 format!("/{ver}/{upstream_id}:cancel")
             } else {
+                if !is_safe_path_id(upstream_id) || upstream_id.contains(':') {
+                    return Err(TranslateError::Invalid(String::from(
+                        "invalid Gemini upstream batch id",
+                    )));
+                }
                 format!("/{ver}/batches/{upstream_id}:cancel")
             };
             Ok(TranslatedRequest {
@@ -463,15 +538,27 @@ pub fn translate_cancel_batch(
                 body: b"{}".to_vec(),
             })
         }
-        "bedrock" => Ok(TranslatedRequest {
-            method: "POST",
-            path: format!(
-                "/model-invocation-job/{}/stop",
-                percent_encode_unreserved(upstream_id)
-            ),
-            headers: Vec::new(),
-            body: Vec::new(),
-        }),
+        "bedrock" => {
+            if upstream_id.is_empty()
+                || matches!(upstream_id, "." | "..")
+                || upstream_id
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                return Err(TranslateError::Invalid(String::from(
+                    "invalid Bedrock upstream job id",
+                )));
+            }
+            Ok(TranslatedRequest {
+                method: "POST",
+                path: format!(
+                    "/model-invocation-job/{}/stop",
+                    percent_encode_unreserved(upstream_id)
+                ),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
         other => Err(TranslateError::Config(format!(
             "unsupported batch provider protocol `{other}`"
         ))),
@@ -520,6 +607,11 @@ pub fn translate_batch_response(
                 if !is_safe_path_id(eid) || eid == ctx.input_file_id {
                     return Err(String::from(
                         "OpenAI Batch response contained invalid `error_file_id`",
+                    ));
+                }
+                if batch.output_file_id.as_deref() == Some(eid) {
+                    return Err(String::from(
+                        "OpenAI Batch response returned identical `output_file_id` and `error_file_id`",
                     ));
                 }
             }
@@ -654,11 +746,18 @@ enum ResponsesOutputItem {
 }
 
 #[derive(Serialize)]
+struct IncompleteDetails {
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
 struct ResponsesBody<'a> {
     id: String,
     object: &'static str,
     created_at: u64,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete_details: Option<IncompleteDetails>,
     model: &'a str,
     output: Vec<ResponsesOutputItem>,
     usage: BatchUsage,
@@ -750,11 +849,27 @@ fn push_success_output_line(
                     status: "completed",
                 });
             }
+            let (resp_status, incomplete_details) = match args.finish_reason {
+                "length" => (
+                    "incomplete",
+                    Some(IncompleteDetails {
+                        reason: "max_output_tokens",
+                    }),
+                ),
+                "content_filter" => (
+                    "incomplete",
+                    Some(IncompleteDetails {
+                        reason: "content_filter",
+                    }),
+                ),
+                _ => ("completed", None),
+            };
             EndpointOutputBody::Responses(ResponsesBody {
                 id: format!("resp_{}", args.req_id),
                 object: "response",
                 created_at: args.created_at,
-                status: "completed",
+                status: resp_status,
+                incomplete_details,
                 model: args.model,
                 output,
                 usage: BatchUsage {
@@ -1107,10 +1222,12 @@ impl<'de> Visitor<'de> for AnthBlockVisitor<'_> {
         }
 
         if btype.as_deref() == Some("tool_use") {
+            let fn_name = name.filter(|s| !s.is_empty()).ok_or_else(|| {
+                de::Error::custom("Anthropic tool_use block missing non-empty `name`")
+            })?;
             let call_id = id
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("call_{}_{}", self.line_idx, self.block_idx));
-            let fn_name = name.unwrap_or_default();
             let args = input.map_or("{}", RawValue::get);
             if !spend_tool_call_budget(&call_id, &fn_name, args, self.budget) {
                 return Err(de::Error::custom("output limit exceeded"));
@@ -1446,15 +1563,19 @@ fn parse_anthropic_result_line(
     Ok(parsed)
 }
 
+fn deser_null_default_u64<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(Option::<u64>::deserialize(d)?.unwrap_or(0))
+}
+
 #[derive(Deserialize)]
 struct AnthUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     output_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     cache_read_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     cache_creation_input_tokens: u64,
 }
 
@@ -1575,7 +1696,8 @@ fn translate_anthropic_results_inner(
                                 e.error
                                     .as_ref()
                                     .and_then(|inner| inner.message.as_deref())
-                                    .or(e.message.as_deref())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| e.message.as_deref().filter(|s| !s.is_empty()))
                             })
                             .unwrap_or(rtype)
                             .to_owned();
@@ -1584,7 +1706,8 @@ fn translate_anthropic_results_inner(
                                 e.error
                                     .as_ref()
                                     .and_then(|inner| inner.etype.as_deref())
-                                    .or(e.etype.as_deref())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| e.etype.as_deref().filter(|s| !s.is_empty()))
                             })
                             .unwrap_or(rtype)
                             .to_owned();
@@ -1657,13 +1780,15 @@ fn translate_anthropic_results_inner(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or(default_model);
-                let stop_reason = msg.stop_reason.as_deref().unwrap_or("end_turn");
+                let stop_reason = msg.stop_reason.as_deref();
 
                 let content_text = msg.content.content_text;
                 let tool_calls = msg.content.tool_calls;
                 let finish_reason = match stop_reason {
-                    "max_tokens" => "length",
-                    "tool_use" => "tool_calls",
+                    Some("max_tokens" | "model_context_window_exceeded") => "length",
+                    Some("tool_use") => "tool_calls",
+                    Some("refusal") => "content_filter",
+                    None if !tool_calls.is_empty() => "tool_calls",
                     _ => "stop",
                 };
                 push_success_output_line(
@@ -1694,7 +1819,8 @@ fn translate_anthropic_results_inner(
                             e.error
                                 .as_ref()
                                 .and_then(|inner| inner.message.as_deref())
-                                .or(e.message.as_deref())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| e.message.as_deref().filter(|s| !s.is_empty()))
                         })
                         .unwrap_or(rtype)
                         .to_owned();
@@ -1703,7 +1829,8 @@ fn translate_anthropic_results_inner(
                             e.error
                                 .as_ref()
                                 .and_then(|inner| inner.etype.as_deref())
-                                .or(e.etype.as_deref())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| e.etype.as_deref().filter(|s| !s.is_empty()))
                         })
                         .unwrap_or(rtype)
                         .to_owned();
@@ -2423,7 +2550,67 @@ impl<'de> Visitor<'de> for ContentPartVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut ptype = None::<String>;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PartType {
+            AbsentOrNull,
+            Text,
+            Other,
+        }
+        struct PartTypeSeed;
+        impl<'de> DeserializeSeed<'de> for PartTypeSeed {
+            type Value = PartType;
+            fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                struct PartTypeVisitor;
+                impl<'de> Visitor<'de> for PartTypeVisitor {
+                    type Value = PartType;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                        if matches!(v, "text" | "input_text" | "output_text") {
+                            Ok(PartType::Text)
+                        } else {
+                            Ok(PartType::Other)
+                        }
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(PartType::AbsentOrNull)
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(PartType::AbsentOrNull)
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(PartType::Other)
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(PartType::Other)
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(PartType::Other)
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(PartType::Other)
+                    }
+                    fn visit_seq<S: SeqAccess<'de>>(
+                        self,
+                        mut seq: S,
+                    ) -> Result<Self::Value, S::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(PartType::Other)
+                    }
+                    fn visit_map<M: MapAccess<'de>>(
+                        self,
+                        mut map: M,
+                    ) -> Result<Self::Value, M::Error> {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(PartType::Other)
+                    }
+                }
+                d.deserialize_any(PartTypeVisitor)
+            }
+        }
+
+        let mut ptype = PartType::AbsentOrNull;
         let mut text = None::<String>;
         let mut first = true;
 
@@ -2445,16 +2632,11 @@ impl<'de> Visitor<'de> for ContentPartVisitor {
                 }
             };
             match key.as_ref() {
-                "type" => ptype = map.next_value_seed(OptStrSeed)?,
-                "text" => {
-                    if matches!(
-                        ptype.as_deref(),
-                        None | Some("text" | "input_text" | "output_text")
-                    ) {
-                        text = map.next_value_seed(OptStrSeed)?;
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
+                "type" => {
+                    ptype = map.next_value_seed(PartTypeSeed)?;
+                }
+                "text" if ptype != PartType::Other => {
+                    text = map.next_value_seed(OptStrSeed)?;
                 }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
@@ -2462,10 +2644,7 @@ impl<'de> Visitor<'de> for ContentPartVisitor {
             }
         }
 
-        if matches!(
-            ptype.as_deref(),
-            None | Some("text" | "input_text" | "output_text")
-        ) {
+        if ptype != PartType::Other {
             Ok(text)
         } else {
             Ok(None)
@@ -3109,7 +3288,7 @@ impl<'de> Visitor<'de> for GemInputBodyVisitor<'_> {
                     })?;
                 }
                 "prompt" => {
-                    let mut pbudget = ByteBudget::new(self.prompt_cap);
+                    let mut pbudget = ByteBudget::new(self.budget.remaining.min(self.prompt_cap));
                     let p = map.next_value_seed(ContentExtractSeed {
                         budget: &mut pbudget,
                     });
@@ -3609,6 +3788,7 @@ struct GemParsedResponse {
     response_id: Option<String>,
     model_version: Option<String>,
     first_candidate: Option<GemParsedCandidate>,
+    prompt_block_reason: Option<String>,
     usage_metadata: Option<GemUsageMeta>,
 }
 
@@ -4017,6 +4197,7 @@ impl<'de> Visitor<'de> for GemResponseVisitor<'_> {
         let mut response_id = None::<String>;
         let mut model_version = None::<String>;
         let mut first_candidate = None::<GemParsedCandidate>;
+        let mut prompt_block_reason = None::<String>;
         let mut usage_metadata = None::<GemUsageMeta>;
         let mut first = true;
 
@@ -4046,6 +4227,16 @@ impl<'de> Visitor<'de> for GemResponseVisitor<'_> {
                         budget: &mut *self.budget,
                     })?;
                 }
+                "promptFeedback" => {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct PromptFeedback {
+                        #[serde(default)]
+                        block_reason: Option<String>,
+                    }
+                    let pf: Option<PromptFeedback> = map.next_value()?;
+                    prompt_block_reason = pf.and_then(|p| p.block_reason).filter(|s| !s.is_empty());
+                }
                 "usageMetadata" => usage_metadata = map.next_value()?,
                 _ => {
                     map.next_value::<IgnoredAny>()?;
@@ -4057,6 +4248,7 @@ impl<'de> Visitor<'de> for GemResponseVisitor<'_> {
             response_id,
             model_version,
             first_candidate,
+            prompt_block_reason,
             usage_metadata,
         })
     }
@@ -4190,13 +4382,13 @@ struct GemResultStatus {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GemUsageMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     prompt_token_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     candidates_token_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     thoughts_token_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_null_default_u64")]
     cached_content_token_count: u64,
 }
 
@@ -4357,9 +4549,14 @@ fn translate_gemini_results_inner(
                 }
                 let finish_reason = match raw_finish.as_str() {
                     "MAX_TOKENS" => "length",
-                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                        "content_filter"
-                    }
+                    "SAFETY"
+                    | "RECITATION"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "MALFORMED_FUNCTION_CALL" => "content_filter",
+                    "" if resp.prompt_block_reason.is_some() => "content_filter",
                     _ if !tool_calls.is_empty() => "tool_calls",
                     _ => "stop",
                 };
@@ -4520,11 +4717,11 @@ fn translate_gemini_response(
         .filter(|s| is_safe_gemini_resource(s, "batches/"))
         .ok_or_else(|| String::from("Gemini batch response missing valid `name`"))?
         .to_owned();
-    let meta = val.get("metadata");
+    let meta = val.get("metadata").filter(|v| v.is_object());
     let errors = val
         .get("error")
-        .or_else(|| meta.and_then(|m| m.get("error")))
         .filter(|v| v.is_object())
+        .or_else(|| meta.and_then(|m| m.get("error")).filter(|v| v.is_object()))
         .map(|err_obj| {
             let code = err_obj
                 .get("code")
@@ -4555,8 +4752,8 @@ fn translate_gemini_response(
         });
     let raw_state = meta
         .and_then(|m| m.get("state"))
-        .or_else(|| val.get("state"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .or_else(|| val.get("state").and_then(Value::as_str));
 
     let status = match raw_state {
         Some(
@@ -4576,7 +4773,7 @@ fn translate_gemini_response(
         Some(other) => return Err(format!("unknown Gemini batch state `{other}`")),
         None if errors.is_some() => BatchStatus::Failed,
         None if val.get("done").and_then(Value::as_bool) == Some(true)
-            && val.get("response").is_some() =>
+            && val.get("response").is_some_and(Value::is_object) =>
         {
             BatchStatus::Completed
         }
@@ -4585,7 +4782,8 @@ fn translate_gemini_response(
 
     let stats = meta
         .and_then(|m| m.get("batchStats"))
-        .or_else(|| val.get("batchStats"));
+        .filter(|v| v.is_object())
+        .or_else(|| val.get("batchStats").filter(|v| v.is_object()));
     let total = stats
         .and_then(|s| s.get("requestCount"))
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
@@ -4601,37 +4799,51 @@ fn translate_gemini_response(
 
     let created_at = meta
         .and_then(|m| m.get("createTime"))
-        .or_else(|| val.get("createTime"))
         .and_then(Value::as_str)
+        .or_else(|| val.get("createTime").and_then(Value::as_str))
         .and_then(parse_rfc3339_to_unix)
         .unwrap_or(ctx.now_s);
     let end_time = meta
         .and_then(|m| m.get("endTime"))
-        .or_else(|| val.get("endTime"))
         .and_then(Value::as_str)
+        .or_else(|| val.get("endTime").and_then(Value::as_str))
         .and_then(parse_rfc3339_to_unix);
 
     let raw_results_file = val
         .get("response")
         .and_then(|r| r.get("responsesFile"))
-        .or_else(|| val.get("dest").and_then(|d| d.get("fileName")))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            val.get("dest")
+                .and_then(|d| d.get("fileName"))
+                .and_then(Value::as_str)
+        })
         .or_else(|| {
             meta.and_then(|m| m.get("output"))
                 .and_then(|o| o.get("responsesFile"))
+                .and_then(Value::as_str)
         })
         .or_else(|| {
             meta.and_then(|m| m.get("dest"))
                 .and_then(|d| d.get("fileName"))
-        })
-        .and_then(Value::as_str);
+                .and_then(Value::as_str)
+        });
     let results_path = raw_results_file
         .filter(|rp| is_safe_gemini_resource(rp, "files/"))
         .map(str::to_owned);
 
     let usage = val
         .get("usageMetadata")
-        .or_else(|| val.get("response").and_then(|r| r.get("usageMetadata")))
-        .or_else(|| meta.and_then(|m| m.get("usageMetadata")))
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            val.get("response")
+                .and_then(|r| r.get("usageMetadata"))
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| {
+            meta.and_then(|m| m.get("usageMetadata"))
+                .filter(|v| v.is_object())
+        })
         .map(|um| {
             let prompt_tokens = um
                 .get("promptTokenCount")

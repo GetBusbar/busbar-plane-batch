@@ -1732,14 +1732,14 @@ pub(crate) fn analyze_batch_jsonl_typed(
             if limits.pii_screening_mode == PiiMode::Redact && total_found > 0 {
                 None
             } else {
-                if let Some(dup) = seen_ids.replace(parsed.custom_id) {
-                    return Err(JsonlError::Invalid(format!(
-                        "line {line_no}: duplicate custom_id `{dup}`"
-                    )));
-                }
                 if limits.pii_screening_mode == PiiMode::Block && total_found > 0 {
                     return Err(JsonlError::PiiBlocked(format!(
                         "PII screening blocked batch item on line {line_no} ({total_found} finding(s))"
+                    )));
+                }
+                if let Some(dup) = seen_ids.replace(parsed.custom_id) {
+                    return Err(JsonlError::Invalid(format!(
+                        "line {line_no}: duplicate custom_id `{dup}`"
                     )));
                 }
                 if let Some(buf) = redacted_buf.as_mut() {
@@ -2236,7 +2236,9 @@ pub fn build_conversation_projection(items: &[BatchInputLine]) -> (Vec<u8>, bool
     }
 
     let doc = ProjDoc { messages: msgs };
-    let bytes = json::to_vec(&doc).unwrap_or_else(|_| br#"{"messages":[]}"#.to_vec());
+    let Ok(bytes) = json::to_vec(&doc) else {
+        return (br#"{"messages":[]}"#.to_vec(), false);
+    };
     if bytes.len() > MAX_PROJECTION_BYTES {
         return (br#"{"messages":[]}"#.to_vec(), false);
     }
@@ -2271,12 +2273,61 @@ fn apply_text_to_content_field(val: &mut Value, key: &str, new_text: &str) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
-    if let Some(existing) = obj.get(key) {
-        if existing.as_str() == Some(new_text) {
-            return;
+    match obj.get_mut(key) {
+        None => {
+            if new_text.is_empty() {
+                return;
+            }
         }
-        if !existing.is_string() && extract_message_text(Some(existing)) == new_text {
-            return;
+        Some(existing) => {
+            if existing.as_str() == Some(new_text) {
+                return;
+            }
+            if !existing.is_string() && extract_message_text(Some(existing)) == new_text {
+                return;
+            }
+            if let Some(arr) = existing.as_array_mut() {
+                let mut replaced = false;
+                arr.retain_mut(|part| {
+                    if part.is_string() {
+                        if !replaced {
+                            *part = Value::String(new_text.to_owned());
+                            replaced = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                    let is_text_part = part.as_object().is_some_and(|pobj| {
+                        let type_ok = match pobj.get("type") {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(t)) => {
+                                matches!(t.as_str(), "text" | "input_text" | "output_text")
+                            }
+                            Some(_) => false,
+                        };
+                        type_ok && pobj.get("text").and_then(Value::as_str).is_some()
+                    });
+                    if is_text_part {
+                        if !replaced {
+                            if let Some(pobj) = part.as_object_mut() {
+                                pobj.insert(
+                                    String::from("text"),
+                                    Value::String(new_text.to_owned()),
+                                );
+                            }
+                            replaced = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+                if replaced {
+                    return;
+                }
+            }
         }
     }
     obj.insert(String::from(key), Value::String(new_text.to_owned()));
@@ -2561,14 +2612,27 @@ fn redact_object_pii(obj: &mut json::Map, skip_model_str: bool) -> u32 {
     }
     let old = std::mem::take(obj);
     let mut total = 0u32;
+    let mut next_suffix: BTreeMap<String, usize> = BTreeMap::new();
     for (k, mut v) in old {
         if skip_model_str && k == "model" && v.is_string() {
             obj.insert(k, v);
             continue;
         }
-        let (new_k, kn) = redact_pii_text_if_needed(&k).unwrap_or((k, 0));
+        let (mut new_k, kn) = redact_pii_text_if_needed(&k).unwrap_or((k, 0));
         total = total.saturating_add(kn);
         total = total.saturating_add(redact_value_pii(&mut v));
+        if obj.contains_key(&new_k) {
+            let base = new_k;
+            let n = next_suffix.entry(base.clone()).or_insert(2);
+            loop {
+                let candidate = format!("{base}_{n}");
+                *n = n.saturating_add(1);
+                if !obj.contains_key(&candidate) {
+                    new_k = candidate;
+                    break;
+                }
+            }
+        }
         obj.insert(new_k, v);
     }
     total
